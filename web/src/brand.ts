@@ -1,1 +1,1 @@
-export const PRODUCT_NAME = "Borealis";
+export const PRODUCT_NAME = "Avalanche";

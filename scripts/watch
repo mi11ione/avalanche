@@ -21,7 +21,7 @@ function envValue(name: string): string {
 
 const port = process.env.NIGHTSHIFT_PORT || envValue("PORT") || "8790";
 const local = `127.0.0.1:${port}`;
-const product = process.env.PRODUCT_NAME || envValue("PRODUCT_NAME") || "Borealis";
+const product = process.env.PRODUCT_NAME || envValue("PRODUCT_NAME") || "Avalanche";
 const tty = process.stdout.isTTY === true;
 const plainEveryMs = 1000;
 

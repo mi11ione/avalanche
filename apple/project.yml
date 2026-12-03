@@ -8,7 +8,7 @@ options:
 settings:
   base:
     DEVELOPMENT_TEAM: ""
-    NIGHTSHIFT_DISPLAY_NAME: Borealis
+    NIGHTSHIFT_DISPLAY_NAME: Avalanche
     NIGHTSHIFT_BUNDLE_ID: dev.nightshift.app
     MACOSX_DEPLOYMENT_TARGET: "26.4"
     IPHONEOS_DEPLOYMENT_TARGET: "26.4"
