@@ -125,8 +125,17 @@ final class SkyPrintRenderer: SkyDrawing {
     private var layoutPositions: [String: CGPoint] = [:]
     private var rememberedPositions: [String: CGPoint] = [:]
     private var settled = false
-    private var calmRects: [SIMD4<Float>] = []
-    private var calmLevels: [Float] = []
+    private struct CalmLayer {
+        var rect: SIMD4<Float>
+        var level: Float
+        var wanted: Bool
+    }
+
+    private var calmLayers: [CalmLayer] = []
+    private var calmHoldUntil: Double = 0
+    private var calmSize: (Int, Int)?
+    private var frameDelta: Float = 0
+    private var frameSnap = false
 
     init(device: MTLDevice) throws {
         self.device = device
@@ -276,26 +285,53 @@ final class SkyPrintRenderer: SkyDrawing {
             ease(&energy, to: targetEnergy, dt: dt, tau: 2.2)
             ease(&thinking, to: targetThinking, dt: dt, tau: 1.0)
         }
-        let zones = scene.calmZones.prefix(8).map { SIMD4<Float>(Float($0.minX), Float($0.minY), Float($0.maxX), Float($0.maxY)) }
-        for slot in 0..<max(zones.count, calmRects.count) {
-            if slot >= calmRects.count {
-                calmRects.append(zones[slot])
-                calmLevels.append(snap ? 1 : 0)
+        frameDelta = dt
+        frameSnap = snap
+    }
+
+    private static func calmRect(_ zone: CGRect) -> SIMD4<Float>? {
+        let values = [zone.minX, zone.minY, zone.maxX, zone.maxY].map { Float($0) }
+        guard values.allSatisfy({ $0.isFinite }) else { return nil }
+        let low = SIMD2<Float>(max(values[0], 0), max(values[1], 0))
+        let high = SIMD2<Float>(min(values[2], 1), min(values[3], 1))
+        let extent = high - low
+        guard extent.x > 0.01, extent.y > 0.005, extent.x * extent.y < 0.9 * 0.9, !(extent.x > 0.9 && extent.y > 0.9) else { return nil }
+        return SIMD4(low.x, low.y, high.x, high.y)
+    }
+
+    private func updateCalm(time: Double, width: Int, height: Int) {
+        if calmSize?.0 != width || calmSize?.1 != height {
+            calmSize = (width, height)
+            calmHoldUntil = frameSnap ? time : time + 0.5
+        }
+        let held = !frameSnap && time < calmHoldUntil
+        let wanted = held ? [] : scene.calmZones.compactMap(Self.calmRect)
+        var matched = Set<Int>()
+        for rect in wanted {
+            let close = calmLayers.indices.first { index in
+                !matched.contains(index) && calmLayers[index].wanted && simd_reduce_max(simd_abs(calmLayers[index].rect - rect)) < 0.02
             }
-            if slot < zones.count {
-                if snap || calmLevels[slot] < 0.05 {
-                    calmRects[slot] = zones[slot]
-                } else {
-                    calmRects[slot] += (zones[slot] - calmRects[slot]) * (1 - exp(-dt / 0.35))
-                }
-                if snap { calmLevels[slot] = 1 } else { ease(&calmLevels[slot], to: 1, dt: dt, tau: 0.5) }
+            if let close {
+                matched.insert(close)
             } else {
-                if snap { calmLevels[slot] = 0 } else { ease(&calmLevels[slot], to: 0, dt: dt, tau: 0.5) }
+                calmLayers.append(CalmLayer(rect: rect, level: frameSnap ? 1 : 0, wanted: true))
+                matched.insert(calmLayers.count - 1)
             }
         }
-        while let last = calmLevels.last, last < 0.01, calmLevels.count > zones.count {
-            calmLevels.removeLast()
-            calmRects.removeLast()
+        for index in calmLayers.indices {
+            let keep = matched.contains(index)
+            calmLayers[index].wanted = keep
+            let target: Float = keep ? 1 : 0
+            if frameSnap {
+                calmLayers[index].level = target
+            } else {
+                ease(&calmLayers[index].level, to: target, dt: frameDelta, tau: 0.4)
+            }
+        }
+        calmLayers.removeAll { !$0.wanted && $0.level < 0.01 }
+        if calmLayers.count > 8 {
+            calmLayers.sort { ($0.wanted ? 1 : 0, $0.level) > ($1.wanted ? 1 : 0, $1.level) }
+            calmLayers.removeLast(calmLayers.count - 8)
         }
     }
 
@@ -329,6 +365,7 @@ final class SkyPrintRenderer: SkyDrawing {
         advance(time: time)
         let width = target.width
         let height = target.height
+        updateCalm(time: time, width: width, height: height)
         let w = Float(width)
         let h = Float(height)
         let dot = Self.dotSize(width: width, height: height, scale: scale)
@@ -351,18 +388,18 @@ final class SkyPrintRenderer: SkyDrawing {
             viewport: SIMD4(w, h, dot, t),
             pole: SIMD4(pole.x, pole.y, rotation, thinking),
             ground: SIMD4(horizonPx, w * 0.5, energy, scale),
-            finish: SIMD4(min(max(headroom, 1), 4), linearOutput ? 1 : 0, shimmer - shimmer.rounded(.down), Float(calmRects.count)),
+            finish: SIMD4(min(max(headroom, 1), 4), linearOutput ? 1 : 0, shimmer - shimmer.rounded(.down), Float(calmLayers.count)),
             drift: SIMD4(t * 0.045, reference, 0, 0),
             calm: (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero),
             calmLevel: (.zero, .zero)
         )
         withUnsafeMutableBytes(of: &uniforms.calm) { raw in
             let slots = raw.bindMemory(to: SIMD4<Float>.self)
-            for (index, rect) in calmRects.enumerated() { slots[index] = rect }
+            for (index, layer) in calmLayers.enumerated() { slots[index] = layer.rect }
         }
         withUnsafeMutableBytes(of: &uniforms.calmLevel) { raw in
             let slots = raw.bindMemory(to: Float.self)
-            for (index, level) in calmLevels.enumerated() { slots[index] = level }
+            for (index, layer) in calmLayers.enumerated() { slots[index] = layer.level * layer.level * (3 - 2 * layer.level) }
         }
         let uniformLength = MemoryLayout<PrintUniforms>.stride
 

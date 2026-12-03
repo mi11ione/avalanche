@@ -11,6 +11,8 @@ export interface LinkHandlers {
 const backoffMs = [200, 400, 800, 1200, 1800, 2500];
 const silenceLimitMs = 13000;
 const openLimitMs = 7000;
+const staleAfterMs = 7000;
+const replacedReason = "replaced by a new connection";
 
 export class PoolLink {
   private socket: WebSocket | null = null;
@@ -19,6 +21,7 @@ export class PoolLink {
   private heardAt = 0;
   private greeted = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private yielded = false;
   private outbox: WorkerToServer[] = [];
 
   constructor(
@@ -55,7 +58,10 @@ export class PoolLink {
   }
 
   nudge(): void {
-    if (this.socket && this.socket.readyState <= WebSocket.OPEN) return;
+    this.yielded = false;
+    const socket = this.socket;
+    if (socket && socket.readyState === WebSocket.CONNECTING) return;
+    if (socket && socket.readyState === WebSocket.OPEN && Date.now() - this.heardAt < staleAfterMs) return;
     this.attempt = 0;
     this.scheduleOpen(0);
   }
@@ -90,6 +96,7 @@ export class PoolLink {
 
   private open(): void {
     this.drop();
+    this.yielded = false;
     this.handlers.state("connecting");
     let socket: WebSocket;
     try {
@@ -137,8 +144,10 @@ export class PoolLink {
       this.handlers.message(message);
     };
 
-    socket.onclose = () => {
-      if (this.socket === socket) this.lost();
+    socket.onclose = (event) => {
+      if (this.socket !== socket) return;
+      if (event.code === 1000 && event.reason === replacedReason && document.visibilityState !== "visible") this.yieldToVisibleTab();
+      else this.lost();
     };
 
     socket.onerror = () => {
@@ -152,6 +161,14 @@ export class PoolLink {
     for (const message of pending) this.deliver(message);
   }
 
+  private yieldToVisibleTab(): void {
+    this.drop();
+    this.yielded = true;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.handlers.state("down");
+  }
+
   private lost(): void {
     this.drop();
     this.handlers.state("down");
@@ -163,7 +180,7 @@ export class PoolLink {
   private watch(): void {
     const socket = this.socket;
     if (!socket) {
-      if (!this.retryTimer) this.scheduleOpen(0);
+      if (!this.retryTimer && !this.yielded) this.scheduleOpen(0);
       return;
     }
     const now = Date.now();

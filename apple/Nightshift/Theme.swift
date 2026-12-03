@@ -12,6 +12,7 @@ enum Ink {
     static let warm = Color(red: 1.0, green: 0.906, blue: 0.651)
     static let alarm = Color(red: 1.0, green: 0.56, blue: 0.5)
     static let navy = Color(red: 0.02, green: 0.039, blue: 0.141)
+    static let dim = Color(red: 0.3, green: 0.34, blue: 0.56)
     static let cobalt = Color(red: 0.122, green: 0.247, blue: 0.722)
 }
 
@@ -67,14 +68,62 @@ struct Wordmark: View {
     }
 }
 
+enum Ground: Equatable {
+    case dark
+    case light
+}
+
 enum Stipple {
     static let side = 256
     static let levels = 20
 
+    static let cell = 64
+
+    static let ranks: [Float] = {
+        let n = cell
+        let count = n * n
+        let radius = 6
+        let span = radius * 2 + 1
+        var kernel = [Float](repeating: 0, count: span * span)
+        for dy in -radius...radius {
+            for dx in -radius...radius {
+                kernel[(dy + radius) * span + dx + radius] = exp(-Float(dx * dx + dy * dy) / (2 * 1.9 * 1.9))
+            }
+        }
+        var energy = [Float](repeating: 0, count: count)
+        var state: UInt64 = 0x2545_F491_4F6C_DD1D
+        for index in 0..<count {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            energy[index] = Float(state >> 40) / Float(1 << 24) * 0.001
+        }
+        var rank = [Float](repeating: 0, count: count)
+        energy.withUnsafeMutableBufferPointer { field in
+            kernel.withUnsafeBufferPointer { weights in
+                for step in 0..<count {
+                    var best = 0
+                    var low = Float.greatestFiniteMagnitude
+                    for index in 0..<count where field[index] < low {
+                        low = field[index]
+                        best = index
+                    }
+                    rank[best] = (Float(step) + 0.5) / Float(count)
+                    field[best] = .infinity
+                    let bx = best % n, by = best / n
+                    for dy in -radius...radius {
+                        let y = (by + dy + n) % n
+                        for dx in -radius...radius {
+                            let x = (bx + dx + n) % n
+                            field[y * n + x] += weights[(dy + radius) * span + dx + radius]
+                        }
+                    }
+                }
+            }
+        }
+        return rank
+    }()
+
     static func threshold(_ x: Int, _ y: Int) -> Double {
-        let inner = 0.06711056 * Double(x) + 0.00583715 * Double(y)
-        let value = 52.9829189 * (inner - inner.rounded(.down))
-        return value - value.rounded(.down)
+        Double(ranks[(y % cell) * cell + x % cell])
     }
 
     static let tiles: [CGImage] = (0...levels).compactMap { level in
@@ -103,6 +152,10 @@ enum Stipple {
             shouldInterpolate: false,
             intent: .defaultIntent
         )
+    }
+
+    static func warm() {
+        Task.detached(priority: .userInitiated) { _ = tiles.count }
     }
 
     static func shading(density: Double, dot: CGFloat) -> GraphicsContext.Shading? {
@@ -155,12 +208,9 @@ struct StippleField: View {
 }
 
 extension View {
-    func inked(_ width: CGFloat = 1) -> some View {
-        let edge = Ink.navy.opacity(0.8)
-        return shadow(color: edge, radius: 0, x: width, y: 0)
-            .shadow(color: edge, radius: 0, x: -width, y: 0)
-            .shadow(color: edge, radius: 0, x: 0, y: width)
-            .shadow(color: edge, radius: 0, x: 0, y: -width)
+    func inked(_ width: CGFloat = 1, on ground: Ground = .dark) -> some View {
+        colorMultiply(ground == .light ? Ink.navy : .white)
+            .shadow(color: Ink.navy.opacity(width > 0 && ground == .dark ? 0.9 : 0), radius: width, x: 0, y: 0)
     }
 
     func stippled(_ density: Double, reach: CGFloat = 44, feather: CGFloat = 44) -> some View {

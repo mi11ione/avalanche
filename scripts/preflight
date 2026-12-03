@@ -1,0 +1,544 @@
+#!/bin/bash
+source "$(dirname "$0")/lib.sh"
+set +e +u +o pipefail
+
+warm=1
+kill_stray=0
+for arg in "$@"; do
+  case "$arg" in
+    --warm) warm=1 ;;
+    --no-warm) warm=0 ;;
+    --kill-stray) kill_stray=1 ;;
+    *) printf '%s\n' "usage: scripts/preflight [--no-warm] [--kill-stray]" >&2; exit 2 ;;
+  esac
+done
+
+HERO_PROMPT="Will we see the northern lights from Kaamos Lodge in Aavasaksa, Lapland, this Saturday night? We are there Friday and Saturday."
+LOCAL="http://127.0.0.1:$NS_PORT"
+WORK="$(mktemp -d -t preflight)"
+trap 'rm -rf "$WORK"' EXIT
+fails=()
+warns=()
+started_ms=0
+
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
+started_ms="$(now_ms)"
+thousands() { perl -pe '1 while s/^(-?\d+)(\d{3})/$1,$2/'; }
+secs() { awk -v ms="$1" 'BEGIN { printf "%.1f", ms / 1000 }'; }
+row() { printf '  %s %-10s %s\n' "$1" "$2" "$3"; }
+pass() { row "${NS_GREEN}ok  ${NS_OFF}" "$1" "$2"; }
+attention() { row "${NS_YELLOW}warn${NS_OFF}" "$1" "$2"; warns+=("$1: $2"); }
+failure() { row "${NS_RED}FAIL${NS_OFF}" "$1" "$2"; fails+=("$1: $2"); }
+note() { row "    " "$1" "$2"; }
+section() { printf '\n%s\n' "${NS_BOLD}$1${NS_OFF}"; }
+plain() { printf '%s' "$1" | sed $'s/\033\\[[0-9;]*m//g'; }
+
+printf '%s\n' "${NS_BOLD}$NS_PRODUCT preflight${NS_OFF}  $(date '+%T')$([ $warm = 1 ] && printf '  (with a warm-up task)')"
+
+url="$(ns_current_url 2>/dev/null)"
+ping -c 20 -i 0.1 -t 5 1.1.1.1 >"$WORK/ping" 2>&1 &
+ping_pid=$!
+public_probes() {
+  local host resolve=() edge_ip path
+  for path in /api/state /join; do
+    ns_public_probe "$url" "$path" >"$WORK/probe${path//\//_}"
+    echo $? >"$WORK/probe${path//\//_}.rc"
+  done &
+  host="${url#https://}"; host="${host%%/*}"
+  if [ -z "$(dscacheutil -q host -a name "$host" 2>/dev/null | grep ip_address)" ]; then
+    edge_ip="$(curl -s -m 4 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$host&type=A" 2>/dev/null | jq -r '[.Answer[]? | select(.type == 1) | .data][0] // empty' 2>/dev/null)"
+    [ -n "$edge_ip" ] && resolve=(--resolve "$host:443:$edge_ip")
+  fi
+  curl -s --http1.1 -m 2 -o /dev/null -w '%{http_code}' "${resolve[@]}" -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" "$url/ws/worker" >"$WORK/ws" 2>/dev/null
+  : >"$WORK/rtt"
+  for i in 1 2 3 4 5; do
+    curl -s -m 4 -o /dev/null -w '%{time_total}\n' "${resolve[@]}" "$url/api/billing/packs" >>"$WORK/rtt" 2>/dev/null
+  done
+  wait
+}
+public_pid=""
+if [ -n "$url" ]; then
+  public_probes &
+  public_pid=$!
+fi
+
+section "server"
+server_pid="$(ns_port_owner "$NS_PORT")"
+if ns_server_alive; then
+  pass "process" "pid $(cat "$NS_SERVER_PID"), up since $(ps -p "$(cat "$NS_SERVER_PID")" -o lstart= | sed 's/^ *//; s/ *$//')"
+  server_pid="$(cat "$NS_SERVER_PID")"
+elif [ -n "$server_pid" ]; then
+  attention "process" "port $NS_PORT is served by pid $server_pid, which scripts/up did not start"
+else
+  failure "process" "nothing listens on port $NS_PORT (scripts/up)"
+fi
+state_ms_start="$(now_ms)"
+curl -s -m 4 -o "$WORK/state.json" "$LOCAL/api/state" 2>/dev/null
+state_ms=$(( $(now_ms) - state_ms_start ))
+if jq -e '.devices and .tasks and .wallet' "$WORK/state.json" >/dev/null 2>&1; then
+  pass "api" "/api/state answers locally in $state_ms ms ($(( $(wc -c <"$WORK/state.json") / 1024 )) KB)"
+  have_state=1
+else
+  failure "api" "/api/state does not answer on $LOCAL"
+  have_state=0
+fi
+if [ $have_state = 1 ]; then
+  jq -r '.now as $now | .tasks[] | select(.state == "planning" or .state == "running" or .state == "synthesizing") | [.id, .state, (($now - .createdAt) / 1000 | floor)] | @tsv' "$WORK/state.json" >"$WORK/active"
+  if [ ! -s "$WORK/active" ]; then
+    pass "tasks" "nothing in flight"
+  else
+    while IFS=$'\t' read -r tid tstate tage; do
+      if [ "$tage" -gt 180 ]; then
+        failure "tasks" "$tid stuck in $tstate for ${tage} s"
+      else
+        note "tasks" "$tid is $tstate (${tage} s old)"
+      fi
+    done <"$WORK/active"
+  fi
+fi
+if [ -f "$NS_SERVER_LOG" ]; then
+  start_line="$(grep -n '^===== .* start port=' "$NS_SERVER_LOG" | tail -1 | cut -d: -f1)"
+  tail -n +"${start_line:-1}" "$NS_SERVER_LOG" >"$WORK/log"
+  log_start="$(head -1 "$WORK/log" | sed -nE 's/^===== ([0-9-]+ [0-9:]+) start.*/\1/p')"
+  errors="$(grep -cE 'unhandled rejection|uncaught exception|tick failed' "$WORK/log")"
+  if [ "$errors" -gt 0 ]; then
+    failure "log" "$errors error line(s) since the start at ${log_start:-?}; first: $(grep -m1 -E 'unhandled rejection|uncaught exception|tick failed' "$WORK/log" | cut -c1-110)"
+  else
+    pass "log" "no unhandled rejection, uncaught exception or tick failure since ${log_start:-the start}"
+  fi
+  server_age=999
+  [ -n "$server_pid" ] && server_age="$(ps -p "$server_pid" -o etime= | awk -F'[-:]' '{ n = NF; s = $n + 60 * $(n-1); if (n >= 3) s += 3600 * $(n-2); if (n >= 4) s += 86400 * $(n-3); print s }')"
+  verda_line="$(grep -E '^verda warmup' "$WORK/log" | tail -1)"
+  if printf '%s' "$verda_line" | grep -q 'warmup failed'; then
+    failure "verda" "$(printf '%s' "$verda_line" | cut -c1-120)"
+  elif [ -n "$verda_line" ]; then
+    pass "verda" "$(printf '%s' "$verda_line" | sed -E 's/^verda warmup /warm: /')"
+  elif [ "${server_age:-999}" -lt 30 ]; then
+    attention "verda" "no warm-up line yet (server is ${server_age} s old)"
+  else
+    failure "verda" "no 'verda warmup' line since the start: the guaranteed tier may be missing (check VERDA_* in .env)"
+  fi
+  creem_line="$(grep -E '^\[creem\] ready' "$WORK/log" | tail -1)"
+  if [ -n "$creem_line" ]; then
+    creem_host="$(printf '%s' "$creem_line" | sed -nE 's#.*\(https://([^)]+)\).*#\1#p')"
+    pass "creem" "ready on ${creem_host:-?}, $(printf '%s' "$creem_line" | grep -oE 'packs=[0-9]+' | sed 's/packs=//') packs"
+  elif grep -qE '^\[creem\].*(fail|error)' "$WORK/log"; then
+    failure "creem" "$(grep -E '^\[creem\].*(fail|error)' "$WORK/log" | tail -1 | cut -c1-110)"
+  elif [ "${server_age:-999}" -lt 30 ]; then
+    attention "creem" "no ready line yet (server is ${server_age} s old)"
+  else
+    failure "creem" "no '[creem] ready' line since the start: checkout will not work"
+  fi
+else
+  failure "log" "$NS_SERVER_LOG does not exist"
+fi
+
+section "public URL"
+if [ -z "$url" ]; then
+  failure "url" "no public URL in data/public-url.txt"
+else
+  snapshot_url="$(jq -r '.publicUrl // empty' "$WORK/state.json" 2>/dev/null)"
+  if [ -n "$snapshot_url" ] && [ "$snapshot_url" != "$url" ]; then
+    failure "url" "$url in data/public-url.txt, but the server announces $snapshot_url (scripts/restart-server)"
+  else
+    pass "url" "$url"
+  fi
+  if ns_tunnel_alive; then
+    pass "tunnel" "pid $(cat "$NS_TUNNEL_PID"), $(cat "$NS_DATA/tunnel-mode.txt" 2>/dev/null || echo '?') mode, $(ns_tunnel_ready_connections) edge connections"
+  else
+    attention "tunnel" "no tunnel process from scripts/up (data/tunnel.pid); the URL may be served from elsewhere"
+  fi
+  wait "$public_pid" 2>/dev/null
+  for path in /api/state /join; do
+    probe="$(cat "$WORK/probe${path//\//_}")"
+    if [ "$(cat "$WORK/probe${path//\//_}.rc")" = 0 ]; then
+      case "$(plain "$probe")" in
+        *"does not resolve"*) attention "$path" "$(plain "$probe")" ;;
+        *) pass "$path" "$(plain "$probe")" ;;
+      esac
+    else
+      failure "$path" "$(plain "$probe")"
+    fi
+  done
+  ws_code="$(cat "$WORK/ws")"
+  if [ "$ws_code" = "101" ]; then
+    pass "/ws/worker" "WebSocket upgrade 101"
+  else
+    failure "/ws/worker" "WebSocket upgrade returned ${ws_code:-nothing} (expected 101)"
+  fi
+  rtt="$(awk '$1 > 0 { v[++n] = $1 * 1000 } END { if (n == 0) { print ""; exit } for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t } printf "%d %d %d", v[1], v[int((n + 1) / 2)], v[n] }' "$WORK/rtt")"
+  if [ -z "$rtt" ]; then
+    failure "latency" "no answer from $url/api/billing/packs"
+  else
+    set -- $rtt
+    if [ "$2" -gt 600 ]; then
+      attention "latency" "round trip through the tunnel min $1 / median $2 / max $3 ms (slow)"
+    else
+      pass "latency" "round trip through the tunnel min $1 / median $2 / max $3 ms"
+    fi
+  fi
+fi
+
+section "internet"
+route -n get default >"$WORK/route" 2>/dev/null
+iface="$(awk '/interface:/ { print $2 }' "$WORK/route")"
+gateway="$(awk '/gateway:/ { print $2 }' "$WORK/route")"
+if [ -z "$iface" ]; then
+  failure "route" "no default route: this Mac is offline"
+else
+  port_name="$(networksetup -listallhardwareports 2>/dev/null | awk -v dev="$iface" '/^Hardware Port:/ { sub(/^Hardware Port: /, ""); name = $0 } $0 == "Device: " dev { print name; exit }')"
+  ssid="$(ipconfig getsummary "$iface" 2>/dev/null | awk -F' : ' '/^ +SSID :/ { print $2; exit }')"
+  case "$gateway" in
+    172.20.10.*) link="iPhone Personal Hotspot" ;;
+    *) case "$port_name" in
+         *iPhone*|*iPad*) link="phone tethering over USB ($port_name)" ;;
+         Wi-Fi) if [ -n "$ssid" ] && [ "$ssid" != "<redacted>" ]; then link="Wi-Fi \"$ssid\""; else link="Wi-Fi (macOS hides the network name)"; fi ;;
+         *) link="${port_name:-$iface}" ;;
+       esac ;;
+  esac
+  pass "route" "$link via $iface, gateway $gateway"
+fi
+wait "$ping_pid" 2>/dev/null
+loss="$(sed -nE 's/.* ([0-9.]+)% packet loss.*/\1/p' "$WORK/ping")"
+avg="$(sed -nE 's#^round-trip [^=]+= [0-9.]+/([0-9.]+)/([0-9.]+)/.*#\1#p' "$WORK/ping")"
+max="$(sed -nE 's#^round-trip [^=]+= [0-9.]+/([0-9.]+)/([0-9.]+)/.*#\2#p' "$WORK/ping")"
+if [ -z "$loss" ]; then
+  failure "ping" "no answer from 1.1.1.1"
+else
+  ping_text="1.1.1.1: ${loss}% loss, average ${avg:-?} ms, worst ${max:-?} ms (20 packets)"
+  if awk -v l="$loss" -v a="${avg:-9999}" 'BEGIN { exit !(l > 2 || a > 150) }'; then
+    attention "ping" "$ping_text"
+  else
+    pass "ping" "$ping_text"
+  fi
+fi
+
+section "wallet"
+balance="$(jq -r '.wallet.balanceMicros // empty' "$WORK/state.json" 2>/dev/null)"
+credits_per_micro=1
+if [ -z "$balance" ]; then
+  failure "wallet" "no wallet in the snapshot"
+  wallet_credits="?"
+else
+  balance="${balance%.*}"
+  if [ "$balance" -lt 500000 ]; then
+    topup=$((5000000 - balance))
+    reply="$(curl -s -m 5 -X POST -H 'content-type: application/json' -d "{\"micros\":$topup}" "$LOCAL/api/billing/dev-topup" 2>/dev/null)"
+    after="$(printf '%s' "$reply" | jq -r '.balanceMicros // empty' 2>/dev/null)"
+    if [ -n "$after" ]; then
+      attention "wallet" "was $(printf '%s' "$((balance * credits_per_micro))" | thousands) credits: topped up $(printf '%s' "$((topup * credits_per_micro))" | thousands) with the local dev route, now $(printf '%s' "$((${after%.*} * credits_per_micro))" | thousands) credits"
+      balance="${after%.*}"
+    else
+      failure "wallet" "$(printf '%s' "$((balance * credits_per_micro))" | thousands) credits and the dev top-up failed: $(printf '%s' "$reply" | jq -r '.error // .' 2>/dev/null | cut -c1-100)"
+    fi
+  else
+    pass "wallet" "$(printf '%s' "$((balance * credits_per_micro))" | thousands) credits ($(awk -v m="$balance" 'BEGIN { printf "$%.2f", m / 1000000 }'))"
+  fi
+  wallet_credits="$(printf '%s' "$((balance * credits_per_micro))" | thousands)"
+fi
+
+section "pool"
+pool_count=0
+if [ $have_state = 1 ]; then
+  jq -r '
+    [.devices[] | select(.online)] as $on |
+    ($on | length),
+    ([$on[] | select(.caps.gpu != null and .status.state != "away")] | length),
+    ([$on[] | select(.caps.gpu != null and .status.state == "away")] | length),
+    ([$on[] | select(.caps.llm != null and .caps.kind != "cloud" and .status.state != "away")] | length),
+    ([$on[] | select(.caps.kind == "cloud")] | length)
+  ' "$WORK/state.json" >"$WORK/counts"
+  { read -r pool_count; read -r gpu_ready; read -r gpu_away; read -r llm_local; read -r cloud_count; } <"$WORK/counts"
+  by_kind="$(jq -r '[.devices[] | select(.online)] | group_by(.caps.kind) | map("\(length) \(.[0].caps.kind)") | join(", ")' "$WORK/state.json")"
+  pass "online" "$pool_count device(s): ${by_kind:-none}"
+  jq -r '.now as $now | .devices[] | select(.online) | [.caps.kind, .caps.name, .owner, .status.state, (if .caps.gpu then "gpu" else "-" end), (.caps.llm.model // "-"), (($now - .joinedAt) / 60000 | floor)] | @tsv' "$WORK/state.json" |
+    while IFS=$'\t' read -r kind name owner dstate gpu model age; do
+      printf '              %-6s %-16s %-16s %-5s %-4s %s\n' "$kind" "${name:0:16}" "${owner:0:16}" "$dstate" "$gpu" "${model:0:34}"
+    done
+  if [ "$gpu_ready" = 0 ]; then
+    failure "gpu" "no GPU device online and usable${gpu_away:+ ($gpu_away away)}: gpu jobs cannot run"
+  elif [ "$gpu_ready" -lt 3 ]; then
+    attention "gpu" "$gpu_ready usable GPU device(s): gpu jobs cannot all be checked on two devices (needs 3)"
+  else
+    pass "gpu" "$gpu_ready usable GPU devices: gpu jobs can be checked on two devices"
+  fi
+  if [ "$llm_local" = 0 ]; then
+    attention "models" "no device with its own model is online and usable: every read goes to the cloud tier"
+  else
+    pass "models" "$llm_local device(s) with an on-device model"
+  fi
+  [ "${cloud_count:-0}" = 0 ] && failure "verda" "the cloud tier is not in the pool"
+  jq -r '.devices[] | select(.online and ((.owner // "" | test("^sim-|^probe")) or (.id // "" | test("^(probe|integ|sim)-")) or (.caps.gpu.name // "" | test("\\(sim\\)")))) | "\(.id) \(.caps.name) (\(.owner))"' "$WORK/state.json" >"$WORK/simulated"
+  while IFS= read -r line; do
+    failure "test device" "$line is a simulated worker: it takes real jobs, stop whatever runs it"
+  done <"$WORK/simulated"
+  jq -r '.devices[] | select(.online and .status.state == "away") | "\(.caps.kind) \(.caps.name) (\(.owner))"' "$WORK/state.json" | while IFS= read -r line; do
+    row "${NS_YELLOW}warn${NS_OFF}" "away" "$line"
+  done
+  away_count="$(jq '[.devices[] | select(.online and .status.state == "away")] | length' "$WORK/state.json")"
+  [ "$away_count" -gt 0 ] && warns+=("away: $away_count device(s) are away (owner using them or on battery)")
+  jq -r '.now as $now | .devices[] | select(.online and .caps.kind == "web" and ($now - .joinedAt) > 3600000) | "\(.caps.name) (\(.owner)), joined \((($now - .joinedAt) / 60000) | floor) min ago"' "$WORK/state.json" >"$WORK/stale"
+  while IFS= read -r line; do
+    attention "stale tab" "$line: close that tab if it is a test page"
+  done <"$WORK/stale"
+fi
+
+section "this Mac"
+batt="$(pmset -g batt 2>/dev/null)"
+if printf '%s' "$batt" | head -1 | grep -q "AC Power"; then
+  pass "power" "on AC power"
+else
+  failure "power" "on battery ($(printf '%s' "$batt" | sed -nE 's/.*\)[[:space:]]+([0-9]+%;[^;]*;[^p]*).*/\1/p' | sed 's/ *$//')): plug in the charger"
+fi
+if pmset -g 2>/dev/null | grep -qE 'lowpowermode[[:space:]]+1'; then
+  failure "low power" "Low Power Mode is on: System Settings > Battery"
+else
+  pass "low power" "Low Power Mode off"
+fi
+caff_pid="$(cat "$NS_DATA/caffeinate.pid" 2>/dev/null)"
+caff_left=0
+if [ -n "$caff_pid" ] && ps -p "$caff_pid" -o command= 2>/dev/null | grep -q 'caffeinate -dimsu -t 3600'; then
+  caff_age="$(ps -p "$caff_pid" -o etime= | awk -F'[-:]' '{ n = NF; s = $n + 60 * $(n-1); if (n >= 3) s += 3600 * $(n-2); print s }')"
+  caff_left=$(( 3600 - caff_age ))
+fi
+if [ "$caff_left" -ge 1800 ]; then
+  pass "sleep" "caffeinate (pid $caff_pid) keeps display and system awake for $(( caff_left / 60 )) more min"
+else
+  [ -n "$caff_pid" ] && kill "$caff_pid" 2>/dev/null
+  new_caff="$(ns_detach /dev/null caffeinate -dimsu -t 3600)"
+  echo "$new_caff" >"$NS_DATA/caffeinate.pid"
+  pass "sleep" "started caffeinate -dimsu -t 3600 (pid $new_caff): no display or system sleep for 60 min"
+fi
+focus="$(jq -r '[.data[]?.storeAssertionRecords[]?] | length' ~/Library/DoNotDisturb/DB/Assertions.json 2>/dev/null)"
+if [ -n "$focus" ] && [ "$focus" -gt 0 ]; then
+  focus_mode="$(jq -r '[.data[]?.storeAssertionRecords[]?][0].assertionDetails.assertionDetailsModeIdentifier // "a Focus"' ~/Library/DoNotDisturb/DB/Assertions.json 2>/dev/null | sed 's/^com\.apple\.//; s/^focus\.//')"
+  pass "focus" "Focus is on ($focus_mode)"
+elif [ -n "$focus" ]; then
+  attention "focus" "no Focus is on: turn on Do Not Disturb in Control Centre (and on the iPhones)"
+else
+  attention "focus" "cannot read the Focus state: turn on Do Not Disturb by hand"
+fi
+free_gb="$(df -g "$NS_ROOT" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+if [ -z "$free_gb" ]; then
+  attention "disk" "cannot read free space"
+elif [ "$free_gb" -lt 5 ]; then
+  failure "disk" "only ${free_gb} GB free"
+else
+  pass "disk" "${free_gb} GB free"
+fi
+
+tunnel_pid="$(cat "$NS_TUNNEL_PID" 2>/dev/null)"
+ps -axo pid=,command= >"$WORK/ps"
+app_re="\\.app/Contents/MacOS/($NS_PRODUCT|Nightshift)$"
+awk -v re="$app_re" '{ pid = $1; cmd = $0; sub(/^ *[0-9]+ +/, "", cmd); if (cmd ~ re) printf "%s\t%s\n", pid, cmd }' "$WORK/ps" >"$WORK/apps"
+release_dir="$NS_DERIVED/Build/Products/Release/"
+keep_app="$(awk -F '\t' -v dir="$release_dir" 'index($2, dir) == 1 { print $1; exit }' "$WORK/apps")"
+[ -n "$keep_app" ] || keep_app="$(head -1 "$WORK/apps" | cut -f1)"
+awk -v me=$$ -v srv="${server_pid:-0}" -v tun="${tunnel_pid:-0}" -v app="${keep_app:-0}" -v re="$app_re" '
+  {
+    pid = $1; cmd = $0; sub(/^ *[0-9]+ +/, "", cmd)
+    exe = cmd; sub(/ .*/, "", exe); n = split(exe, parts, "/"); base = parts[n]
+    if (pid == me || pid == srv || pid == tun || pid == app) next
+    if (cmd ~ /scripts\/preflight/) next
+    if (base == "zsh" || base == "bash" || base == "sh" || base == "timeout" || base == "script") next
+    why = ""
+    if (base == "bun" && cmd ~ /server\/index\.ts/) why = "another coordinator"
+    else if (cmd ~ /server\/sim\.ts/) why = "server/sim.ts"
+    else if (cmd ~ /nightshift-cli/) why = "nightshift-cli worker"
+    else if (cmd ~ /--headless|ms-playwright|playwright|chrome-headless-shell/) why = "headless browser"
+    else if (cmd ~ /Simulator\.app\/Contents\/MacOS\/Simulator/) why = "Simulator"
+    else if (base == "launchd_sim") why = "booted simulator"
+    else if (base == "xcodebuild" || base == "swift-build" || base == "swift-frontend") why = base
+    else if (base == "sky-preview") why = "sky-preview"
+    else if (cmd ~ re) why = "second copy of the app"
+    if (why != "") printf "%s\t%s\t%s\n", pid, why, substr(cmd, 1, 80)
+  }' "$WORK/ps" >"$WORK/stray"
+if [ ! -s "$WORK/stray" ]; then
+  pass "processes" "nothing stray (no other coordinator, simulator, build, headless browser or extra app)"
+else
+  summary="$(cut -f2 "$WORK/stray" | sort | uniq -c | awk '{ c = $1; $1 = ""; sub(/^ /, ""); printf "%s%s x%d", (NR > 1 ? ", " : ""), $0, c }')"
+  if [ $kill_stray = 1 ]; then
+    grep -q $'\tbooted simulator\t' "$WORK/stray" && xcrun simctl shutdown all >/dev/null 2>&1
+    kill -TERM $(cut -f1 "$WORK/stray") 2>/dev/null
+    ns_sleep 1.5
+    survivors=""
+    for pid in $(cut -f1 "$WORK/stray"); do
+      if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null; survivors="$survivors $pid"; fi
+    done
+    attention "processes" "terminated $(wc -l <"$WORK/stray" | tr -d ' '): $summary${survivors:+ (force-killed$survivors)}"
+    cut -f1 "$WORK/stray" >"$WORK/killed"
+  else
+    attention "processes" "should not run during the pitch: $summary (rerun with --kill-stray)"
+    while IFS=$'\t' read -r pid why cmd; do
+      printf '              %-7s %-22s %s\n' "$pid" "$why" "$cmd"
+    done <"$WORK/stray"
+  fi
+fi
+ps -Ao pid=,%cpu=,comm= -r 2>/dev/null | awk -v srv="${server_pid:-0}" -v app="${keep_app:-0}" '$2 > 60 && $1 != srv && $1 != app { cmd = $0; sub(/^ *[0-9]+ +[0-9.]+ +/, "", cmd); n = split(cmd, p, "/"); name = (cmd ~ /CoreSimulator/ ? "simulator " : "") p[n]; printf "%s %s (pid %s, %d%% CPU)", (c++ ? "," : ""), name, $1, $2 } END { if (c) print "" }' >"$WORK/hogs"
+[ -s "$WORK/hogs" ] && attention "cpu" "busy right now:$(cat "$WORK/hogs")"
+gpu_busy="$(ioreg -r -d 1 -c IOAccelerator 2>/dev/null | grep -oE '"Device Utilization %"=[0-9]+' | head -1 | cut -d= -f2)"
+if [ -n "$gpu_busy" ]; then
+  if [ "$gpu_busy" -gt 50 ]; then attention "gpu load" "GPU ${gpu_busy}% busy right now"; else pass "gpu load" "GPU ${gpu_busy}% busy"; fi
+fi
+
+section "app"
+if [ -s "$WORK/killed" ]; then
+  grep -v -F -x -f "$WORK/killed" <(cut -f1 "$WORK/apps") >"$WORK/apps-left" 2>/dev/null
+  app_count="$(grep -c . "$WORK/apps-left")"
+else
+  app_count="$(grep -c . "$WORK/apps")"
+fi
+if [ "$app_count" = 0 ]; then
+  failure "app" "$NS_PRODUCT is not running on this Mac (scripts/mac)"
+else
+  app_cmd="$(awk -F '\t' -v p="$keep_app" '$1 == p { print $2 }' "$WORK/apps")"
+  app_bundle="${app_cmd%/Contents/MacOS/*}"
+  if [ "$app_count" -gt 1 ]; then
+    failure "app" "$app_count copies running (rerun with --kill-stray to keep only pid $keep_app)"
+  else
+    pass "app" "one copy running, pid $keep_app"
+  fi
+  case "$app_bundle" in
+    "$release_dir"*) pass "build" "Release build from data/DerivedData" ;;
+    *) failure "build" "the running app is $app_bundle, not the Release build in data/DerivedData (scripts/mac)" ;;
+  esac
+  baked="$(/usr/libexec/PlistBuddy -c 'Print :NightshiftServerURL' "$app_bundle/Contents/Info.plist" 2>/dev/null)"
+  if [ -n "$url" ] && [ "$baked" = "$url" ]; then
+    pass "server url" "baked URL matches $url"
+  else
+    failure "server url" "app is built for '${baked:-nothing}', the public URL is '$url' (scripts/mac)"
+  fi
+  app_exe="$app_bundle/Contents/MacOS/$(basename "$app_cmd")"
+  built="$(stat -f '%Sm' -t '%H:%M:%S' "$app_exe" 2>/dev/null)"
+  newer="$(find "$NS_ROOT/apple" \( -name .build -o -name xcuserdata -o -name .swiftpm -o -name DerivedData -o -name '*.xcuserstate' \) -prune -o -type f -newer "$app_exe" -print 2>/dev/null | sed "s#^$NS_ROOT/##")"
+  if [ -n "$newer" ]; then
+    attention "build time" "built at $built, but $(printf '%s\n' "$newer" | grep -c .) file(s) under apple/ are newer, e.g. $(printf '%s\n' "$newer" | head -2 | paste -sd ',' - | sed 's/,/, /')"
+  else
+    pass "build time" "built at $built, newer than every file under apple/"
+  fi
+fi
+
+warm_secs="skipped"
+if [ $warm = 1 ]; then
+  section "warm-up task"
+  submit_ms="$(now_ms)"
+  reply="$(curl -s -m 8 -X POST -H 'content-type: application/json' -d "$(jq -n --arg p "$HERO_PROMPT" '{prompt: $p}')" "$LOCAL/api/tasks" 2>/dev/null)"
+  task_id="$(printf '%s' "$reply" | jq -r '.taskId // empty' 2>/dev/null)"
+  if [ -z "$task_id" ]; then
+    failure "submit" "POST /api/tasks failed: $(printf '%s' "$reply" | jq -r '.error // .' 2>/dev/null | cut -c1-120)"
+  else
+    note "submit" "$task_id"
+    reads_done_ms=""; gpu_done_ms=""; final_state=""
+    deadline=$(( submit_ms + 50000 ))
+    while :; do
+      curl -s -m 3 -o "$WORK/task.json" "$LOCAL/api/tasks/$task_id" 2>/dev/null
+      t="$(now_ms)"
+      line="$(jq -r '[.state, ([.jobs[] | select(.kind != "gpu")] | length), ([.jobs[] | select(.kind != "gpu" and .state == "accepted")] | length), ([.jobs[] | select(.kind == "gpu")] | length), ([.jobs[] | select(.kind == "gpu" and .state == "accepted")] | length)] | @tsv' "$WORK/task.json" 2>/dev/null)"
+      if [ -n "$line" ]; then
+        IFS=$'\t' read -r tstate rt rd gt gd <<<"$line"
+        [ -z "$reads_done_ms" ] && [ "$rt" -gt 0 ] && [ "$rd" = "$rt" ] && reads_done_ms=$t
+        [ -z "$gpu_done_ms" ] && [ "$gt" -gt 0 ] && [ "$gd" = "$gt" ] && gpu_done_ms=$t
+        [ -t 1 ] && printf '\r  %s  %-12s %5s s   reads %s/%s   gpu %s/%s   ' "    " "$tstate" "$(secs $(( t - submit_ms )))" "$rd" "$rt" "$gd" "$gt"
+        if [ "$tstate" = "done" ] || [ "$tstate" = "failed" ]; then final_state="$tstate"; break; fi
+      fi
+      [ "$t" -gt "$deadline" ] && break
+      ns_sleep 0.25
+    done
+    [ -t 1 ] && printf '\r%-78s\r' ""
+    curl -s -m 4 -o "$WORK/state2.json" "$LOCAL/api/state" 2>/dev/null
+    jq -r --argjson sub "$submit_ms" --argjson rd "${reads_done_ms:-0}" --argjson gd "${gpu_done_ms:-0}" '
+      def first_start(f): [.jobs[] | select(f) | .attempts[].startedAt] | min;
+      .createdAt as $c |
+      [
+        ((first_start(true) // $c) - $c),
+        (if first_start(.kind != "gpu") then first_start(.kind != "gpu") - $c else -1 end),
+        (if $rd > 0 then $rd - $c else -1 end),
+        (if first_start(.kind == "gpu") then first_start(.kind == "gpu") - $c else -1 end),
+        (if $gd > 0 then $gd - $c else -1 end),
+        (if .finishedAt then .finishedAt - $c else -1 end),
+        ([.jobs[] | select(.kind != "gpu")] | length),
+        ([.jobs[] | select(.kind == "gpu")] | length)
+      ] | map(tostring) | join("\t")' "$WORK/task.json" >"$WORK/timeline"
+    IFS=$'\t' read -r plan_ms read_start read_end gpu_start gpu_end total_ms n_reads n_gpu <"$WORK/timeline"
+    span() { if [ "$1" -ge 0 ] && [ "$2" -ge 0 ]; then printf '%s s (%s to %s s)' "$(secs $(( $2 - $1 )))" "$(secs "$1")" "$(secs "$2")"; else printf 'not seen'; fi; }
+    note "timeline" "planning       $(secs "${plan_ms:-0}") s"
+    note "" "reading round  $(span "${read_start:--1}" "${read_end:--1}"), ${n_reads:-0} reads"
+    note "" "GPU round      $(span "${gpu_start:--1}" "${gpu_end:--1}"), ${n_gpu:-0} gpu jobs"
+    if [ "${total_ms:--1}" -ge 0 ]; then
+      note "" "answer         at $(secs "$total_ms") s"
+      warm_secs="$(secs "$total_ms")"
+    else
+      warm_secs="$(secs $(( $(now_ms) - submit_ms )))+"
+    fi
+    headline="$(jq -r '(.answer // "") | split("\n")[0]' "$WORK/task.json" 2>/dev/null)"
+    task_error="$(jq -r '.error // empty' "$WORK/task.json" 2>/dev/null)"
+    [ -n "$headline" ] && note "headline" "${NS_BOLD}${headline:0:100}${NS_OFF}"
+    jq -r '[.jobs[] | select(.kind == "gpu" and .state == "accepted") | ([.attempts[] | select(.state == "accepted")] | length)] | "\(map(select(. >= 2)) | length)\t\(map(select(. == 1)) | length)\t\(length)"' "$WORK/task.json" >"$WORK/checks"
+    IFS=$'\t' read -r two one gpu_ok <"$WORK/checks"
+    if [ "${gpu_ok:-0}" -gt 0 ]; then
+      if [ "${one:-0}" = 0 ]; then
+        pass "checks" "all $two gpu jobs checked on two devices"
+      else
+        attention "checks" "$two gpu job(s) checked on two devices, $one accepted from one device (not enough idle GPUs)"
+      fi
+    fi
+    readers="$(jq -r --slurpfile s "$WORK/state2.json" '
+      ($s[0].devices // [] | map({key: .id, value: "\(.caps.name) (\(.owner))"}) | from_entries) as $names |
+      [.jobs[] | select(.kind != "gpu") | .attempts[] | select(.state == "accepted") | .deviceId] | group_by(.) |
+      map("\($names[.[0]] // .[0]) x\(length)") | join(", ")' "$WORK/task.json" 2>/dev/null)"
+    note "reads by" "${readers:-nobody}"
+    cost_micros="$(jq -r '((.cost.providerMicros // 0) + (.cost.platformMicros // 0)) | floor' "$WORK/task.json" 2>/dev/null)"
+    note "cost" "$(printf '%s' "$((${cost_micros:-0} * credits_per_micro))" | thousands) credits ($(awk -v m="${cost_micros:-0}" 'BEGIN { printf "$%.4f", m / 1000000 }'))"
+    if [ -z "$final_state" ]; then
+      failure "warm-up" "$task_id not finished after 50 s (state ${tstate:-unknown}); it keeps running"
+    elif [ "$final_state" = "failed" ]; then
+      failure "warm-up" "$task_id failed: ${task_error:0:120}"
+    elif [ "${total_ms:-0}" -gt 45000 ]; then
+      failure "warm-up" "took $(secs "$total_ms") s (limit 45 s)"
+    elif printf '%s' "$headline" | grep -qE '^(Forecast unavailable|Declined)'; then
+      failure "warm-up" "headline says: ${headline:0:80}"
+    else
+      pass "warm-up" "done in $(secs "$total_ms") s"
+    fi
+    if [ "${read_start:--1}" -ge 0 ] && [ "${read_end:--1}" -ge 0 ]; then
+      read_ms=$(( read_end - read_start ))
+      if [ "$read_ms" -lt 8000 ]; then
+        pass "cache" "reading round $(secs "$read_ms") s: page cache is warm"
+      else
+        note "cache" "reading round $(secs "$read_ms") s (a warm cache brings it under about 8 s; a second run will show it)"
+      fi
+    fi
+    balance="$(jq -r '.wallet.balanceMicros // empty' "$WORK/state2.json" 2>/dev/null)"
+    [ -n "$balance" ] && wallet_credits="$(printf '%s' "$((${balance%.*} * credits_per_micro))" | thousands)"
+    pool_count="$(jq '[.devices[] | select(.online)] | length' "$WORK/state2.json" 2>/dev/null || echo "$pool_count")"
+  fi
+fi
+
+elapsed="$(secs $(( $(now_ms) - started_ms )))"
+warm_label="$warm_secs s"
+[ "$warm_secs" = skipped ] && warm_label="skipped"
+echo
+if [ ${#fails[@]} = 0 ]; then
+  printf '%s\n' "${NS_GREEN}${NS_BOLD}" \
+    "   ██████   ██████ " \
+    "  ██       ██    ██" \
+    "  ██   ███ ██    ██" \
+    "  ██    ██ ██    ██" \
+    "   ██████   ██████ ${NS_OFF}"
+  verdict=0
+else
+  printf '%s\n' "${NS_RED}${NS_BOLD}" \
+    "  ███    ██  ██████           ██████   ██████ " \
+    "  ████   ██ ██    ██         ██       ██    ██" \
+    "  ██ ██  ██ ██    ██ ██████  ██   ███ ██    ██" \
+    "  ██  ██ ██ ██    ██         ██    ██ ██    ██" \
+    "  ██   ████  ██████           ██████   ██████ ${NS_OFF}"
+  verdict=1
+fi
+echo
+printf '  %s\n' "${NS_BOLD}devices in the pool ${pool_count:-?}    warm-up ${warm_label}    wallet ${wallet_credits:-?} credits${NS_OFF}"
+echo
+for reason in "${fails[@]}"; do printf '  %s %s\n' "${NS_RED}FAIL${NS_OFF}" "$reason"; done
+for reason in "${warns[@]}"; do printf '  %s %s\n' "${NS_YELLOW}warn${NS_OFF}" "$reason"; done
+printf '\n  %s\n' "${NS_DIM}preflight took $elapsed s$([ ${#fails[@]} = 0 ] && printf ', GO' || printf ', NO-GO: %d failure(s)' ${#fails[@]})${NS_OFF}"
+exit $verdict

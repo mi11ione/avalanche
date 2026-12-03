@@ -5,6 +5,9 @@ import SwiftUI
 
 final class SkyViewCoordinator: NSObject, MTKViewDelegate {
     var renderer: SkyDrawing?
+    private var pendingScene: SkyScene?
+    private let frameSlots = DispatchSemaphore(value: 2)
+    private let renderQueue = DispatchQueue(label: "nightshift.sky.render", qos: .userInteractive)
     private let start = CACurrentMediaTime()
     private let timeOffset = 180.0
 
@@ -44,7 +47,7 @@ final class SkyViewCoordinator: NSObject, MTKViewDelegate {
     }
 
     func update(scene: SkyScene) {
-        renderer?.setScene(scene)
+        pendingScene = scene
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -58,26 +61,40 @@ final class SkyViewCoordinator: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        guard let renderer, view.bounds.width > 0, view.drawableSize.width > 0 else { return }
-        guard let drawable = view.currentDrawable, let commandBuffer = renderer.queue.makeCommandBuffer() else { return }
+        guard let renderer, view.bounds.width > 0, view.drawableSize.width > 0, let layer = view.layer as? CAMetalLayer else { return }
+        guard frameSlots.wait(timeout: .now()) == .success else { return }
         let scale = Float(view.drawableSize.width / view.bounds.width)
-        if let classic = renderer as? SkyRenderer, classic.auroraFractionNeedsDefault {
-            classic.auroraFraction = SkyRenderer.budgetAuroraFraction(width: Int(view.drawableSize.width), height: Int(view.drawableSize.height))
-            classic.auroraFractionNeedsDefault = false
-        }
         let time = CACurrentMediaTime() - start + timeOffset
-        do {
-            try renderer.encodeFrame(commandBuffer: commandBuffer, target: drawable.texture, scale: scale, time: time, now: Date(), headroom: headroom(for: view), linearOutput: true)
-        } catch {
-            print("NightshiftSky: \(error)")
-            return
+        let now = Date()
+        let room = headroom(for: view)
+        let scene = pendingScene
+        pendingScene = nil
+        let slots = frameSlots
+        renderQueue.async {
+            if let scene { renderer.setScene(scene) }
+            guard let drawable = layer.nextDrawable(), let commandBuffer = renderer.queue.makeCommandBuffer() else {
+                slots.signal()
+                return
+            }
+            if let classic = renderer as? SkyRenderer, classic.auroraFractionNeedsDefault {
+                classic.auroraFraction = SkyRenderer.budgetAuroraFraction(width: drawable.texture.width, height: drawable.texture.height)
+                classic.auroraFractionNeedsDefault = false
+            }
+            do {
+                try renderer.encodeFrame(commandBuffer: commandBuffer, target: drawable.texture, scale: scale, time: time, now: now, headroom: room, linearOutput: true)
+            } catch {
+                print("NightshiftSky: \(error)")
+                slots.signal()
+                return
+            }
+            commandBuffer.addCompletedHandler { [weak renderer] buffer in
+                let seconds = buffer.gpuEndTime - buffer.gpuStartTime
+                if seconds > 0 { renderer?.noteGPUTime(seconds) }
+                slots.signal()
+            }
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
         }
-        commandBuffer.addCompletedHandler { [weak renderer] buffer in
-            let seconds = buffer.gpuEndTime - buffer.gpuStartTime
-            if seconds > 0 { renderer?.noteGPUTime(seconds) }
-        }
-        commandBuffer.present(drawable)
-        commandBuffer.commit()
     }
 }
 

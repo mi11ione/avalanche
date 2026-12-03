@@ -117,6 +117,7 @@ public enum GpuReduce: String, Codable, Sendable {
 public struct GpuPayload: Codable, Hashable, Sendable {
     public var wgsl: String
     public var msl: String?
+    public var kernel: String?
     public var n: Int
     public var words: Int
     public var params: [UInt32]
@@ -402,7 +403,7 @@ public enum WorkerMessage: Encodable, Sendable {
     case pong
 
     enum CodingKeys: String, CodingKey {
-        case t, v, deviceId, owner, caps, status, leaseId, note, ok, result, metrics, error
+        case t, v, deviceId, owner, caps, status, leaseId, note, ok, result, metrics, error, kernelCache
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -415,6 +416,7 @@ public enum WorkerMessage: Encodable, Sendable {
             try c.encode(owner, forKey: .owner)
             try c.encode(caps, forKey: .caps)
             try c.encode(status, forKey: .status)
+            try c.encode(true, forKey: .kernelCache)
         case .status(let status):
             try c.encode("status", forKey: .t)
             try c.encode(status, forKey: .status)

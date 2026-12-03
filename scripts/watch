@@ -1,0 +1,359 @@
+#!/usr/bin/env bun
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+const root = join(dirname(import.meta.path), "..");
+const dataDir = process.env.NIGHTSHIFT_DATA || join(root, "data");
+
+function envValue(name: string): string {
+  try {
+    const lines = readFileSync(join(root, ".env"), "utf8").split("\n");
+    let found = "";
+    for (const line of lines) {
+      const m = line.match(new RegExp(`^\\s*(?:export\\s+)?${name}=(.*)$`));
+      if (m) found = m[1].trim().replace(/^["']|["']$/g, "");
+    }
+    return found;
+  } catch {
+    return "";
+  }
+}
+
+const port = process.env.NIGHTSHIFT_PORT || envValue("PORT") || "8790";
+const local = `127.0.0.1:${port}`;
+const product = process.env.PRODUCT_NAME || envValue("PRODUCT_NAME") || "Borealis";
+const tty = process.stdout.isTTY === true;
+const plainEveryMs = 1000;
+
+const color = (code: string) => (s: string) => (tty ? `\x1b[${code}m${s}\x1b[0m` : s);
+const bold = color("1");
+const dim = color("2");
+const green = color("32");
+const yellow = color("33");
+const red = color("31");
+const boldGreen = color("1;32");
+const boldYellow = color("1;33");
+const boldRed = color("1;31");
+
+const bigDigits: Record<string, string[]> = {
+  "0": ["█▀█", "█ █", "▀▀▀"],
+  "1": ["▀█ ", " █ ", "▀▀▀"],
+  "2": ["▀▀█", "█▀▀", "▀▀▀"],
+  "3": ["▀▀█", " ▀█", "▀▀▀"],
+  "4": ["█ █", "▀▀█", "  ▀"],
+  "5": ["█▀▀", "▀▀█", "▀▀▀"],
+  "6": ["█▀▀", "█▀█", "▀▀▀"],
+  "7": ["▀▀█", "  █", "  ▀"],
+  "8": ["█▀█", "█▀█", "▀▀▀"],
+  "9": ["█▀█", "▀▀█", "▀▀▀"],
+};
+
+function big(n: number): string[] {
+  const digits = String(Math.max(0, Math.floor(n))).split("");
+  return [0, 1, 2].map((row) => digits.map((d) => bigDigits[d]?.[row] ?? "   ").join(" "));
+}
+
+type Any = any;
+let snapshot: Any = null;
+let snapshotAt = 0;
+let connected = false;
+let lastError = "";
+let disconnectedSince = Date.now();
+const onlineSince = new Map<string, number>();
+const newUntil = new Map<string, number>();
+const earnedBase = new Map<string, number>();
+const seenTroubles = new Set<string>();
+const banners: { text: string; until: number; level: "warn" | "fail" }[] = [];
+let primed = false;
+
+const str = (v: unknown, fallback = ""): string => (typeof v === "string" ? v : v == null ? fallback : String(v));
+const num = (v: unknown, fallback = 0): number => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
+const arr = (v: unknown): Any[] => (Array.isArray(v) ? v : []);
+const thousands = (n: number) => Math.round(n).toLocaleString("en-US");
+const secs = (ms: number) => `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
+
+function publicUrl(): string {
+  try {
+    const p = join(dataDir, "public-url.txt");
+    if (existsSync(p)) return readFileSync(p, "utf8").trim();
+  } catch {}
+  return str(snapshot?.publicUrl, "");
+}
+
+function deviceLabel(d: Any): string {
+  return `${str(d?.caps?.name, "?")} (${str(d?.owner, "?")})`;
+}
+
+function ingest(next: Any) {
+  if (!next || typeof next !== "object" || !Array.isArray(next.devices)) return;
+  const now = Date.now();
+  for (const d of arr(next.devices)) {
+    const id = str(d?.id);
+    if (!id) continue;
+    if (d?.online) {
+      if (!onlineSince.has(id)) {
+        onlineSince.set(id, primed ? now : num(d?.joinedAt, now));
+        if (primed) {
+          newUntil.set(id, now + 10_000);
+          earnedBase.set(id, 0);
+        }
+      }
+      if (!earnedBase.has(id)) earnedBase.set(id, num(d?.earnedMicros));
+    } else {
+      onlineSince.delete(id);
+    }
+  }
+  const names = new Map<string, string>(arr(next.devices).map((d: Any) => [str(d?.id), deviceLabel(d)]));
+  for (const task of arr(next.tasks)) {
+    for (const job of arr(task?.jobs)) {
+      for (const a of arr(job?.attempts)) {
+        const s = str(a?.state);
+        if (s !== "lost" && s !== "rejected") continue;
+        const key = `${str(a?.leaseId)}:${s}`;
+        if (seenTroubles.has(key)) continue;
+        seenTroubles.add(key);
+        if (!primed) continue;
+        const who = names.get(str(a?.deviceId)) ?? str(a?.deviceId, "?");
+        const why = str(a?.note) || str(job?.verification?.detail);
+        banners.push({
+          text: `${new Date(now).toTimeString().slice(0, 8)}  job ${s === "lost" ? "lost" : "REJECTED"}  ${str(job?.title, str(job?.key)).slice(0, 34)}  on ${who}${why ? `: ${why.slice(0, 60)}` : ""}`,
+          until: now + (s === "rejected" ? 8000 : 5000),
+          level: s === "rejected" ? "fail" : "warn",
+        });
+      }
+    }
+  }
+  snapshot = next;
+  snapshotAt = now;
+  primed = true;
+}
+
+let ws: WebSocket | null = null;
+let polling = false;
+
+function connect() {
+  try {
+    ws = new WebSocket(`ws://${local}/ws/dash`);
+  } catch (e) {
+    lastError = String(e);
+    setTimeout(connect, 1000);
+    return;
+  }
+  ws.onopen = () => {
+    connected = true;
+    lastError = "";
+  };
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(String(ev.data));
+      if (msg?.t === "snapshot") ingest(msg.state);
+      if (msg?.t === "event" && msg.event?.type === "device.joined") {
+        const id = str(msg.event.deviceId);
+        if (id && primed) {
+          onlineSince.set(id, Date.now());
+          newUntil.set(id, Date.now() + 10_000);
+        }
+      }
+    } catch {}
+  };
+  ws.onerror = () => {
+    lastError = "dash socket error";
+  };
+  ws.onclose = () => {
+    if (connected) disconnectedSince = Date.now();
+    connected = false;
+    ws = null;
+    setTimeout(connect, 1000);
+  };
+}
+
+async function pollWhenDisconnected() {
+  if (polling) return;
+  polling = true;
+  try {
+    if (!connected || Date.now() - snapshotAt > 10_000) {
+      const res = await fetch(`http://${local}/api/state`, { signal: AbortSignal.timeout(2000) });
+      if (res.ok) ingest(await res.json());
+      else lastError = `/api/state ${res.status}`;
+    }
+  } catch (e) {
+    lastError = `server unreachable on :${port}`;
+  } finally {
+    polling = false;
+  }
+}
+
+function pad(s: string, n: number): string {
+  const len = [...s].length;
+  return len >= n ? [...s].slice(0, n).join("") : s + " ".repeat(n - len);
+}
+
+function jobIndex(snap: Any): Map<string, Any> {
+  const map = new Map<string, Any>();
+  for (const t of arr(snap?.tasks)) for (const j of arr(t?.jobs)) map.set(str(j?.id), j);
+  return map;
+}
+
+function frame(): string[] {
+  const width = Math.max(60, (tty ? process.stdout.columns : 120) || 120);
+  const height = Math.max(20, (tty ? process.stdout.rows : 40) || 40);
+  const now = Date.now();
+  const out: string[] = [];
+  const url = publicUrl();
+  const stale = !connected && now - snapshotAt > 3000;
+  const head = `${bold(product)}  ${url || dim("no public URL")}`;
+  const link = connected || !stale ? green(connected ? "live" : "live (polling)") : snapshot ? red(`server unreachable, reconnecting (${secs(now - Math.max(disconnectedSince, snapshotAt))})`) : lastError ? red(`waiting for the server on :${port} (${lastError})`) : dim("connecting");
+  out.push(`${head}   ${link}   ${dim(new Date(now).toTimeString().slice(0, 8))}`);
+  if (!snapshot) return out;
+
+  const devices = arr(snapshot.devices).filter((d: Any) => d?.online);
+  const byKind = new Map<string, number>();
+  for (const d of devices) byKind.set(str(d?.caps?.kind, "?"), (byKind.get(str(d?.caps?.kind, "?")) ?? 0) + 1);
+  const gpuOnline = devices.filter((d: Any) => d?.caps?.gpu);
+  const gpuIdle = gpuOnline.filter((d: Any) => str(d?.status?.state) === "idle");
+  const gpuUsable = gpuOnline.filter((d: Any) => str(d?.status?.state) !== "away");
+  const checks = gpuIdle.length >= 3;
+  const checksBusy = !checks && gpuUsable.length >= 3;
+  const kinds = ["mac", "iphone", "ipad", "web", "cloud"].filter((k) => byKind.has(k)).map((k) => `${byKind.get(k)} ${k}`);
+  for (const [k, n] of byKind) if (!["mac", "iphone", "ipad", "web", "cloud"].includes(k)) kinds.push(`${n} ${k}`);
+  const bigDevices = big(devices.length);
+  const bigGpu = big(gpuOnline.length);
+  const checkWord = checks ? boldGreen("YES") : checksBusy ? boldYellow("BUSY") : boldRed("NO");
+  out.push("");
+  const col = Math.max(16, 30 - bigDevices[0].length);
+  const kindRows = ["", ""];
+  for (const k of kinds.length ? kinds : ["none"]) {
+    const row = kindRows[0].length + k.length + 2 <= col || kindRows[0] === "" ? 0 : 1;
+    kindRows[row] = kindRows[row] ? `${kindRows[row]}, ${k}` : k;
+  }
+  out.push(`  ${bold(bigDevices[0])}  ${pad("devices online", col)}  ${bold(bigGpu[0])}  GPU devices`);
+  out.push(`  ${bold(bigDevices[1])}  ${pad(kindRows[0], col)}  ${bold(bigGpu[1])}  ${gpuUsable.length} usable, ${gpuIdle.length} idle`);
+  out.push(`  ${bold(bigDevices[2])}  ${pad(kindRows[1], col)}  ${bold(bigGpu[2])}  2-device checks: ${checkWord}`);
+  out.push("");
+
+  const tasks = arr(snapshot.tasks).slice().sort((a: Any, b: Any) => num(b?.createdAt) - num(a?.createdAt));
+  const task = tasks[0];
+  const taskLines: string[] = [];
+  if (task) {
+    const st = str(task.state, "?");
+    const jobs = arr(task.jobs);
+    const reads = jobs.filter((j: Any) => str(j?.kind) !== "gpu");
+    const tiles = jobs.filter((j: Any) => str(j?.kind) === "gpu" && str(j?.key).startsWith("img:"));
+    const gpus = jobs.filter((j: Any) => str(j?.kind) === "gpu" && !str(j?.key).startsWith("img:"));
+    const done = (js: Any[]) => js.filter((j: Any) => str(j?.state) === "accepted").length;
+    const failed = (js: Any[]) => js.filter((j: Any) => str(j?.state) === "failed").length;
+    const prog = (label: string, js: Any[]) => {
+      if (js.length === 0) return dim(`${label} -`);
+      const d = done(js);
+      const f = failed(js);
+      const text = `${label} ${d}/${js.length}${f ? ` (${f} failed)` : ""}`;
+      return f ? red(text) : d === js.length ? green(text) : yellow(text);
+    };
+    const active = st === "planning" || st === "running" || st === "synthesizing";
+    const elapsed = (active ? now : num(task.finishedAt, now)) - num(task.createdAt, now);
+    const stateText = active ? boldYellow(st.toUpperCase()) : st === "done" ? boldGreen("DONE") : boldRed(st.toUpperCase());
+    taskLines.push(`${bold("task")} ${dim(str(task.id))}  ${stateText}  ${bold(secs(elapsed))}   ${prog("reads", reads)}   ${prog("gpu jobs", gpus)}   ${prog("tiles", tiles)}`);
+    taskLines.push(`  ${dim(str(task.prompt).replace(/\s+/g, " ").slice(0, width - 4))}`);
+    if (active) {
+      const notes = arr(task.notes);
+      const last = notes[notes.length - 1];
+      if (last) taskLines.push(`  ${str(last.text).replace(/\s+/g, " ").slice(0, width - 4)}`);
+    } else if (st === "done") {
+      const headline = str(task.answer).split("\n")[0] ?? "";
+      const cost = num(task.cost?.providerMicros) + num(task.cost?.platformMicros);
+      const bad = /^(Forecast unavailable|Declined)/.test(headline);
+      taskLines.push(`  ${bad ? boldRed(headline.slice(0, width - 4)) : bold(headline.slice(0, width - 4))}`);
+      taskLines.push(`  ${green(`answered in ${secs(elapsed)}`)}   cost ${thousands(cost)} credits ${dim(`$${(cost / 1_000_000).toFixed(4)}`)}`);
+    } else {
+      taskLines.push(`  ${red(str(task.error, "failed").replace(/\s+/g, " ").slice(0, width - 4))}`);
+    }
+  } else {
+    taskLines.push(dim("no task yet"));
+  }
+  const liveBanners = banners.filter((b) => b.until > now).slice(-3);
+  while (banners.length && banners[0].until <= now) banners.shift();
+  const bannerLines = liveBanners.map((b) => (b.level === "fail" ? red(b.text.slice(0, width - 2)) : yellow(b.text.slice(0, width - 2))));
+
+  const jobs = jobIndex(snapshot);
+  const sorted = devices.slice().sort((a: Any, b: Any) => (onlineSince.get(str(b?.id)) ?? 0) - (onlineSince.get(str(a?.id)) ?? 0));
+  const budget = Math.max(1, height - out.length - taskLines.length - bannerLines.length - 4);
+  out.push(dim(`  ${pad("", 4)}${pad("name", 18)}${pad("handle", 17)}${pad("kind", 7)}${pad("state", 6)}${pad("earned", 9)}doing`));
+  const shown = sorted.length > budget ? sorted.slice(0, budget - 1) : sorted;
+  for (const d of shown) {
+    const id = str(d?.id);
+    const fresh = (newUntil.get(id) ?? 0) > now;
+    const state = str(d?.status?.state, "?");
+    const stateCol = state === "away" ? yellow(pad(state, 6)) : state === "busy" ? green(pad(state, 6)) : pad(state, 6);
+    const earned = Math.max(0, num(d?.earnedMicros) - (earnedBase.get(id) ?? num(d?.earnedMicros)));
+    const job = d?.currentJobId ? jobs.get(str(d.currentJobId)) : null;
+    const doing = job ? `${str(job.kind)}: ${str(job.title, str(job.key))}` : d?.currentJobId ? "working" : "";
+    const kindCol = pad(str(d?.caps?.kind, "?"), 7);
+    const simulated = /^(sim-|probe)/.test(str(d?.owner)) || /^(probe|integ|sim)-/.test(id) || /\(sim\)/.test(str(d?.caps?.gpu?.name));
+    const prefix = simulated ? boldRed(pad("SIM", 4)) : fresh ? boldGreen(pad("NEW", 4)) : pad("", 4);
+    const line = `  ${prefix}${pad(str(d?.caps?.name, "?"), 18)}${pad(str(d?.owner, "?"), 17)}${kindCol}${stateCol}${pad(earned ? `+${thousands(earned)}` : "", 9)}${doing}`;
+    out.push(fresh ? bold(line) : line);
+  }
+  if (shown.length < sorted.length) out.push(dim(`  ... ${sorted.length - shown.length} more`));
+  if (sorted.length === 0) out.push(red("  no devices online"));
+  out.push("");
+  out.push(...taskLines);
+  if (bannerLines.length) {
+    out.push("");
+    out.push(...bannerLines);
+  }
+  return out;
+}
+
+let lastPlain = 0;
+function render() {
+  let lines: string[];
+  try {
+    lines = frame();
+  } catch (e) {
+    lines = [`${product} watch: could not draw this snapshot (${String(e).slice(0, 80)}); waiting for the next one`];
+  }
+  if (tty) {
+    const width = process.stdout.columns || 120;
+    const body = lines.map((l) => l + "\x1b[K").join("\n");
+    process.stdout.write(`\x1b[H${body}\n\x1b[J${dim(`q quits`.padStart(Math.min(width - 1, 10)))}`);
+  } else if (Date.now() - lastPlain >= plainEveryMs) {
+    lastPlain = Date.now();
+    process.stdout.write(`${lines.join("\n")}\n${"-".repeat(72)}\n`);
+  }
+}
+
+function quit() {
+  if (tty) process.stdout.write("\x1b[?25h\x1b[?1049l");
+  try {
+    ws?.close();
+  } catch {}
+  process.exit(0);
+}
+
+process.on("uncaughtException", (e) => {
+  lastError = String((e as Error)?.message ?? e).slice(0, 80);
+});
+process.on("unhandledRejection", (e) => {
+  lastError = String((e as Error)?.message ?? e).slice(0, 80);
+});
+process.on("SIGINT", quit);
+process.on("SIGTERM", quit);
+
+if (tty) {
+  process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J");
+  process.stdout.on("resize", () => process.stdout.write("\x1b[2J"));
+}
+if (process.stdin.isTTY) {
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  process.stdin.on("data", (buf) => {
+    const s = buf.toString();
+    if (s.includes("q") || s.includes("Q") || s.includes("\x03")) quit();
+  });
+}
+
+connect();
+void pollWhenDisconnected();
+setInterval(() => void pollWhenDisconnected(), 1000);
+setInterval(render, 500);
+render();

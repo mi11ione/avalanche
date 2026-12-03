@@ -15,6 +15,7 @@ import {
   describeSweep,
   packAuroraWindow,
   auroraOutcome,
+  auroraCountsPlausible,
   type AuroraOutcome,
   fmt,
   type Interpretation,
@@ -27,6 +28,7 @@ import {
   normalizeName,
   locateFromResults,
   buildSkyContext,
+  nightsNamedIn,
   skyRoundZeroJobs,
   skyInputs,
   skyExtractSystem,
@@ -37,15 +39,7 @@ import {
   type SkyExtract,
   type SkyInputs,
   type SkyLocation,
-  pastIssues,
-  pastIssueRead,
-  coreRows,
-  forecastHistory,
-  historyLine,
-  THREE_DAY_URL,
-  type PastIssue,
 } from "./sky";
-import { timeMachineVersions, withAsOf, splitAsOf } from "../keenable";
 import { systemPrompt, PLAN_SCHEMA, REPAIR_SCHEMA, REPAIR_SYSTEM, type PlanOutput } from "./prompt";
 import { declined, declineAnswer, declineLine, copiedFromPrompt, type UseVerdict } from "./gate";
 import { PRODUCT_NAME } from "../brand";
@@ -155,7 +149,7 @@ interface TaskMemory {
   skyValues: AuroraOutcome | null;
   skySum: number[] | null;
   auroraSums: Map<string, number[]>;
-  sky: { context: SkyContext; inputs: SkyInputs | null; simIds: string[]; render: string | null; issues: PastIssue[]; history: string; widths: string[] } | null;
+  sky: { context: SkyContext; inputs: SkyInputs | null; simIds: string[]; render: string | null } | null;
 }
 
 interface RoundSummary {
@@ -715,10 +709,6 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
     return `${location.latitude.toFixed(2)}°N ${location.longitude.toFixed(2)}°E`;
   }
 
-  function weekdayName(iso: string): string {
-    return ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date(iso).getUTCDay()]!;
-  }
-
   function hh(hour: number): string {
     return String(hour).padStart(2, "0");
   }
@@ -736,14 +726,10 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
   async function skyRoundZero(input: StepInput, memory: TaskMemory): Promise<StepOutput> {
     const now = new Date();
     const towns = townCandidates(input.prompt);
-    const tmKey = process.env.TIME_MACHINE === "0" ? "" : (process.env.KEENABLE_API_KEY ?? "").trim();
-    const versions = tmKey
-      ? timeMachineVersions(tmKey, THREE_DAY_URL, new Date(now.getTime() - 4 * 86400000).toISOString().slice(0, 19) + "Z", now.toISOString().slice(0, 19) + "Z").catch(() => ({ enabled: false, versions: [] as string[] }))
-      : Promise.resolve({ enabled: false, versions: [] as string[] });
     const early = new Map<string, Promise<WebResult[]>>();
     for (const town of towns) early.set(normalizeName(town), searchResults(coordinateQuery(town)));
     const extract = await callModel<SkyExtract>(input.taskId, 0, "sky extract", skyExtractSystem(now), input.prompt, SKY_EXTRACT_SCHEMA, 400, fastModelName()).catch((error: Error) => {
-      note(input.taskId, `place lookup failed (${trim(error.message, 60)}), using the place name as written`);
+      note(input.taskId, `place lookup failed (${trim(error.message, 60)}), using the place name and the night as written`);
       return null;
     });
     if (declined(extract)) return decline(input, extract);
@@ -753,8 +739,8 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
       place: towns[0] ?? "the site",
       town: towns[0] ?? "",
       region: "",
-      night_date: now.toISOString().slice(0, 10),
-      other_night_date: "",
+      night_date: nightsNamedIn(input.prompt, now)[0] ?? now.toISOString().slice(0, 10),
+      other_night_date: nightsNamedIn(input.prompt, now)[1] ?? "",
       utc_offset_hours: 2,
       latitude: NaN,
       longitude: NaN,
@@ -766,7 +752,7 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
       ? { name: target, ...found }
       : { name: target || "the site", latitude: finite(facts.latitude, 66.5), longitude: finite(facts.longitude, 25.7), checked: false, hosts: [] };
     const context = buildSkyContext(facts, now, location);
-    memory.sky = { context, inputs: null, simIds: [], render: null, issues: [], history: "", widths: [] };
+    memory.sky = { context, inputs: null, simIds: [], render: null };
     const nightsText = context.nights.map((night) => `${night.weekday} ${night.date}`).join(" and ");
     note(
       input.taskId,
@@ -780,11 +766,6 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
       return skyRoundOne({ ...input, round: 0 }, memory);
     }
     const jobs = skyRoundZeroJobs(context);
-    const past = await Promise.race([versions, new Promise<{ enabled: boolean; versions: string[] }>((resolve) => setTimeout(() => resolve({ enabled: false, versions: [] }), 300))]);
-    const issues = past.enabled ? pastIssues(past.versions, now, context.nights).map((issue) => ({ ...issue, url: withAsOf(THREE_DAY_URL, issue.asOf) })) : [];
-    memory.sky.issues = issues;
-    jobs.push(...issues.map((issue) => pastIssueRead(issue, coreRows(context.nights[0]!))));
-    if (issues.length) note(input.taskId, `reading how the forecast has changed since ${weekdayName(issues[0]!.slot)} (Keenable Time Machine)`);
     note(
       input.taskId,
       `reading NOAA's Kp forecast${context.cloudReads.length ? ` and the hourly cloud forecast for ${location.name}` : " (no cloud forecast without a confirmed location)"}: ${jobs.length} reads`,
@@ -797,21 +778,6 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
     const context = sky.context;
     const inputs = skyInputs(context, input.jobs);
     sky.inputs = inputs;
-    if (sky.issues.length) {
-      const history = forecastHistory(context, sky.issues, input.jobs, inputs.nights);
-      sky.history = historyLine(context, history);
-      if (sky.history)
-        for (const h of history) {
-          const own = inputs.nights[h.night]!;
-          const night = context.nights[h.night]!;
-          if (h.spreadSd === null || own.kpSource.includes("typical value")) {
-            sky.widths.push(`${night.weekday}: Kp error width \u00b1${own.kpSd.toFixed(2)} (fixed; fewer than two past issues cover ${night.weekday} night)`);
-            continue;
-          }
-          own.kpSd = own.kpSource.includes("27-day outlook") ? Math.max(h.spreadSd, 1.2) : h.spreadSd;
-          sky.widths.push(`${night.weekday}: Kp error width \u00b1${own.kpSd.toFixed(2)} from the spread of ${h.points.length} NOAA issues (Keenable Time Machine)`);
-        }
-    }
     const perNight = context.nights
       .map((night, n) => {
         const own = inputs.nights[n]!;
@@ -872,8 +838,10 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
       const simId = sky.simIds[n];
       const sum = simId ? memory.auroraSums.get(simId) : undefined;
       const sim = simId ? memory.sims.get(simId) : undefined;
-      return sum && sim && sum[0] ? { sum, args: sim.args, outcome: auroraOutcome(sum, sim.args) } : null;
+      return sum && sim && sum[0] && auroraCountsPlausible(sum) ? { sum, args: sim.args, outcome: auroraOutcome(sum, sim.args) } : null;
     });
+    const mainSum = sky.simIds[0] ? memory.auroraSums.get(sky.simIds[0]) : undefined;
+    const impossible = !!mainSum && mainSum.some((value) => value !== 0) && !auroraCountsPlausible(mainSum);
     const night = context.nights[0]!;
     const main = results[0];
     const mainInputs = inputs.nights[0]!;
@@ -906,7 +874,11 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
       );
     } else {
       headline = `Aurora odds from ${context.place} on ${night.weekday} could not be computed`;
-      bullets.push("- The Monte Carlo shards did not finish with agreeing results, so no probability is given.");
+      bullets.push(
+        impossible
+          ? "- The simulation shards came back with counts that cannot be right (for example more aurora nights than nights simulated), so no probability is given."
+          : "- The Monte Carlo shards did not finish with agreeing results, so no probability is given.",
+      );
     }
     const checked: string[] = [];
     const typical: string[] = [];
@@ -945,7 +917,6 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
             ? `${other.weekday} is no better: ${shareText(altPercent)} as well.`
             : `${night.weekday} is still the better night; ${other.weekday} comes out at ${shareText(altPercent)}.`;
     }
-    if (sky.history) for (const width of sky.widths) bullets.push(`- ${width}.`);
     for (const assumption of inputs.assumptions) bullets.push(`- Assumed: ${assumption}.`);
     let reasoning = "";
     try {
@@ -967,17 +938,11 @@ export function createOrchestrator(deps: OrchestratorDeps & OrchestratorHooks): 
     const tilesAll = memory.renderKeys.size;
     const tilesDone = input.jobs.filter((job) => memory.renderKeys.has(job.key) && job.state === "accepted").length;
     const renderLine = sky.render && tilesDone ? `${sky.render}${tilesDone < tilesAll ? ` (${tilesDone} of ${tilesAll} tiles)` : ""}` : "";
-    const blocks: string[] = [[headline, inputsLine, sky.history, renderLine].filter(Boolean).join("\n")];
+    const blocks: string[] = [[headline, inputsLine, renderLine].filter(Boolean).join("\n")];
     if (histogram) blocks.push("```\n" + histogram + "\n```");
     if (reasoning) blocks.push(reasoning);
     blocks.push(bullets.join("\n"));
-    const sourceLine = (s: { url: string; quote: string }) => {
-      const past = splitAsOf(s.url);
-      return past.asOf
-        ? `- [${hostOf(past.url)}, as of ${past.asOf.slice(0, 16).replace("T", " ")} UTC (Keenable Time Machine)](${past.url}): "${s.quote}"`
-        : `- [${hostOf(s.url)}](${s.url}): "${s.quote}"`;
-    };
-    if (summary.sources.length) blocks.push(["**Sources** (quotes checked against the pages served to the devices)", ...summary.sources.map(sourceLine)].join("\n"));
+    if (summary.sources.length) blocks.push(["**Sources** (quotes checked against the pages served to the devices)", ...summary.sources.map((s) => `- [${hostOf(s.url)}](${s.url}): "${s.quote}"`)].join("\n"));
     blocks.push(`_${summary.computeLine}_`);
     if (betterBet) blocks.push(betterBet);
     memories.delete(input.taskId);

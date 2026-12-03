@@ -6,13 +6,15 @@ struct TaskStory: View {
     let model: AppModel
     var compact = false
     var scrim = 0.38
+    var ground = Ground.dark
+    var overField = false
     @State private var step = 0
     @Environment(\.typeScale) private var scale
 
     @ViewBuilder
     private func held<Content: View>(_ content: Content) -> some View {
-        if compact || scrim < 0.02 {
-            content.inked()
+        if compact || scrim < 0.02 || ground == .light {
+            content.inked(on: ground)
         } else {
             content.inked().stippled(min(0.3, scrim), reach: 26, feather: 44)
         }
@@ -67,23 +69,28 @@ struct TaskStory: View {
         if let caption {
             held(Text(caption)
                 .font(scale.sans(compact ? 15 : 19, .medium))
-                .foregroundStyle(Ink.primary.opacity(0.86))
+                .foregroundStyle(Ink.primary.opacity(0.96))
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true))
                 .padding(.top, scale.pt(compact ? 10 : 14))
                 .arriving(step >= 2)
         }
-        held(CostPunch(task: task, compact: compact))
-            .padding(.top, scale.pt(compact ? 20 : 30))
-            .arriving(step >= 3)
-        if compact {
-            Button("details") { model.showDetail = true }
-                .buttonStyle(QuietButtonStyle())
-                .font(scale.sans(16, .semibold))
-                .foregroundStyle(Ink.primary)
-                .inked()
-                .padding(.top, scale.pt(18))
+        if !task.jobs.isEmpty || TaskMoney(task).total > 0 {
+            held(CostPunch(task: task, compact: compact, plain: !overField))
+                .padding(.top, scale.pt(compact ? 20 : 30))
                 .arriving(step >= 3)
+        }
+        if compact {
+            HStack(spacing: scale.pt(28)) {
+                Button("details") { model.showDetail = true }
+                Button("new question") { model.dismissTask() }
+            }
+            .buttonStyle(QuietButtonStyle())
+            .font(scale.sans(16, .semibold))
+            .foregroundStyle(Ink.primary)
+            .inked()
+            .padding(.top, scale.pt(22))
+            .arriving(step >= 3)
         }
         Color.clear
             .frame(height: 0)
@@ -126,24 +133,24 @@ struct LiveLine: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.1)) { _ in
             HStack(alignment: .firstTextBaseline, spacing: scale.pt(compact ? 9 : 14)) {
-                MarkGlyph(state: .running)
+                MarkGlyph(state: .running, size: compact ? 17 : 24)
                 if let count, reading == nil {
                     Text(count)
-                        .font(scale.mono(compact ? 14 : 19, .medium))
+                        .font(scale.mono(compact ? 16 : 24, .medium))
                         .foregroundStyle(Ink.primary)
                         .contentTransition(.numericText())
                         .fixedSize()
                 }
                 Text(reading ?? activity)
-                    .font(scale.sans(compact ? 15 : 20, reading == nil ? .regular : .medium))
-                    .foregroundStyle(reading == nil ? Ink.secondary : Ink.primary)
+                    .font(scale.sans(compact ? 17 : 25, .medium))
+                    .foregroundStyle(Ink.primary.opacity(reading == nil ? 0.92 : 1))
                     .lineLimit(compact ? 2 : 1)
                     .truncationMode(.tail)
                     .contentTransition(.opacity)
                 Spacer(minLength: scale.pt(8))
                 Text(Clock.seconds(model.serverNowMs - task.createdAt))
-                    .font(scale.mono(compact ? 13 : 17))
-                    .foregroundStyle(Ink.tertiary)
+                    .font(scale.mono(compact ? 15 : 22))
+                    .foregroundStyle(Ink.primary.opacity(0.88))
                     .fixedSize()
             }
             .animation(Motion.quick, value: count)
@@ -270,6 +277,7 @@ struct TaskMoney {
 struct CostPunch: View {
     let task: TaskView
     var compact = false
+    var plain = false
     @Environment(\.typeScale) private var scale
 
     var body: some View {
@@ -282,11 +290,11 @@ struct CostPunch: View {
                         .foregroundStyle(Ink.primary)
                     Text("credits  ·  \(Cash.dollars(money.total))")
                         .font(scale.mono(13))
-                        .foregroundStyle(Ink.secondary)
+                        .foregroundStyle(Ink.primary.opacity(0.92))
                 }
                 Text(tail(money))
                     .font(scale.sans(15, .semibold))
-                    .foregroundStyle(Ink.verified)
+                    .foregroundStyle(plain ? Ink.primary : Ink.verified)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else {
@@ -297,20 +305,20 @@ struct CostPunch: View {
                     .foregroundStyle(Ink.primary)
                 Text("credits")
                     .font(scale.sans(19))
-                    .foregroundStyle(Ink.secondary)
+                    .foregroundStyle(Ink.primary.opacity(0.92))
                 dot
                 Text(Cash.dollars(money.total))
                     .font(scale.mono(18))
-                    .foregroundStyle(Ink.secondary)
+                    .foregroundStyle(Ink.primary.opacity(0.92))
                 dot
                 Text(Clock.seconds(money.elapsedMs))
                     .font(scale.mono(18))
-                    .foregroundStyle(Ink.secondary)
+                    .foregroundStyle(Ink.primary.opacity(0.92))
                 if let ratio = money.ratio {
                     dot
                     Text("\(ratio) less than the \(Cash.frontierLabel)")
                         .font(scale.sans(19, .semibold))
-                        .foregroundStyle(Ink.verified)
+                        .foregroundStyle(plain ? Ink.primary : Ink.verified)
                 }
             }
             .lineLimit(1)
@@ -321,7 +329,7 @@ struct CostPunch: View {
     private var dot: some View {
         Text("·")
             .font(scale.sans(19))
-            .foregroundStyle(Ink.faint)
+            .foregroundStyle(Ink.primary.opacity(0.6))
     }
 
     private func tail(_ money: TaskMoney) -> String {
@@ -447,7 +455,7 @@ struct DetailSheet: View {
         let parts = AnswerParts(Words.plain(task.answer ?? ""))
         let ledger = WorkLedger(task: task, model: model)
         ZStack(alignment: .top) {
-            StippleField(density: 0.9, feather: 0)
+            Ink.navy.opacity(0.9)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { model.showDetail = false }

@@ -154,7 +154,7 @@ async function packConcat(bytes: Uint8Array): Promise<GpuResult> {
   return result;
 }
 
-type RunOptions = { fixedChunk?: number };
+type RunOptions = { fixedChunk?: number; stopped?: () => boolean };
 
 async function execute(
   wgsl: string,
@@ -204,6 +204,7 @@ async function execute(
 
   try {
     while (done < n) {
+      if (options.stopped?.()) throw new Error("cancelled");
       const count = Math.min(chunk, n - done);
       const length = count * bytesPerItem;
       slots[0] = count;
@@ -278,8 +279,26 @@ async function execute(
   return { sum: exactSums.map((value) => Number(value)) };
 }
 
-export async function runGpuJob(payload: GpuPayload, onProgress?: (note: string) => void): Promise<GpuResult> {
-  return execute(payload.wgsl, payload.n, payload.words, payload.params, payload.reduce, onProgress);
+const kernelSources = new Map<string, string>();
+
+async function kernelSource(payload: GpuPayload): Promise<string> {
+  if (payload.wgsl) {
+    if (payload.kernel) kernelSources.set(payload.kernel, payload.wgsl);
+    return payload.wgsl;
+  }
+  if (!payload.kernel) throw new Error("gpu job has no kernel source");
+  const cached = kernelSources.get(payload.kernel);
+  if (cached) return cached;
+  const response = await fetch(new URL(`api/kernels/${encodeURIComponent(payload.kernel)}?form=wgsl`, location.origin + "/"));
+  const body = response.ok ? ((await response.json()) as { wgsl?: string }) : {};
+  if (!body.wgsl) throw new Error(`unknown kernel ${payload.kernel}`);
+  kernelSources.set(payload.kernel, body.wgsl);
+  return body.wgsl;
+}
+
+export async function runGpuJob(payload: GpuPayload, onProgress?: (note: string) => void, stopped?: () => boolean): Promise<GpuResult> {
+  const wgsl = await kernelSource(payload);
+  return execute(wgsl, payload.n, payload.words, payload.params, payload.reduce, onProgress, { stopped });
 }
 
 export async function runGpuJobWithChunk(payload: GpuPayload, chunk: number): Promise<GpuResult> {

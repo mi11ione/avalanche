@@ -35,7 +35,7 @@ body {
   touch-action: none;
 }
 
-#sky, #veil {
+#sky {
   position: fixed;
   left: 0;
   top: 0;
@@ -50,11 +50,22 @@ body {
   background: var(--ink);
 }
 
-#veil {
-  opacity: 0;
+#dots {
+  position: fixed;
+  left: 0;
+  top: 0;
+  display: block;
   pointer-events: none;
-  transition: opacity 0.5s steps(3, end);
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+  transition: opacity 0.4s ease;
 }
+
+body.finale.cover #dots {
+  opacity: 0;
+}
+
+
 
 .frame {
   position: fixed;
@@ -68,6 +79,9 @@ body {
 }
 
 .frame canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
   display: block;
   width: 100%;
   height: 100%;
@@ -306,9 +320,7 @@ body.finale .hello {
   pointer-events: none;
 }
 
-body.finale.cover #veil {
-  opacity: 1;
-}
+
 
 body.finale.headline-on .headline {
   opacity: 1;
@@ -328,4 +340,268 @@ body:not(.cover) .headline {
   top: calc(var(--picture-bottom, 40%) + 30px);
   font-size: clamp(20px, 5.6vw, 26px);
   line-height: 1.2;
+}
+
+.frame .sharp {
+  image-rendering: auto;
+}
+
+body.finale.cover main {
+  top: calc(env(safe-area-inset-top) + 26px);
+  bottom: auto;
+  left: auto;
+  right: calc(env(safe-area-inset-right) + var(--gutter));
+}
+
+body.finale.cover .earned {
+  align-items: flex-end;
+  gap: 4px;
+  font-size: clamp(26px, 3vw, 36px);
+}
+
+body.finale.cover .headline {
+  right: calc(env(safe-area-inset-right) + var(--gutter) + 220px);
+  font-size: clamp(22px, 2.6vw, 34px);
+}
+
+.tally {
+  margin-top: -4px;
+  font-family: var(--words);
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 0.01em;
+  color: rgba(159, 196, 255, 0.78);
+}
+
+.tally[hidden] {
+  display: none;
+}
+
+.acts {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  width: min(100%, 360px);
+  margin-bottom: 18px;
+  pointer-events: none;
+}
+
+.quotes, .simtext {
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.quotes {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 114px;
+}
+
+.acts.reading .quotes,
+.acts.sim .simtext {
+  opacity: 1;
+}
+
+.q {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 38px;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: transform 0.22s ease-out, opacity 0.25s ease-out 0.1s;
+}
+
+.q-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11px;
+  line-height: 15px;
+  letter-spacing: 0.02em;
+  color: var(--ice);
+  white-space: nowrap;
+}
+
+.q-source {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.q-device {
+  flex: none;
+  color: var(--ice);
+}
+
+.q-line {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-family: var(--numbers);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--snow);
+  white-space: nowrap;
+}
+
+.q-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.q-text.hosts {
+  font-size: 12px;
+  color: var(--ice);
+}
+
+.q-check {
+  flex: none;
+  font-family: var(--words);
+  font-weight: 600;
+  color: var(--pale);
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.q-check.on {
+  opacity: 1;
+}
+
+.simtext {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.simtext > div {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.simtext > div:empty {
+  display: none;
+}
+
+.act-reads, .act-legend {
+  font-size: 12px;
+  line-height: 18px;
+  letter-spacing: 0.01em;
+  color: var(--ice);
+}
+
+.act-nights {
+  font-family: var(--numbers);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  font-size: 13px;
+  line-height: 22px;
+  letter-spacing: -0.02em;
+  color: var(--snow);
+}
+
+.act-own {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--snow);
+}
+
+.act-mark {
+  position: fixed;
+  left: 0;
+  top: 0;
+  font-family: var(--numbers);
+  font-size: 10px;
+  line-height: 12px;
+  color: var(--ice);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+body.acts-sim .act-mark {
+  opacity: 1;
+}
+
+body.acts-sim .doing {
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+body.greeting .acts,
+body.finale .acts,
+body.finale .act-mark {
+  opacity: 0;
+}
+
+.proof {
+  display: block;
+  margin-top: 10px;
+  font-family: var(--words);
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  color: var(--ice);
+  font-variant-numeric: tabular-nums;
+}
+
+.proof:empty {
+  display: none;
+}
+
+.pages {
+  position: fixed;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+body.acts-reading .pages {
+  opacity: 1;
+}
+
+body.greeting .pages,
+body.finale .pages {
+  opacity: 0;
+}
+
+.page-host {
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-family: var(--numbers);
+  font-size: 9px;
+  line-height: 12px;
+  letter-spacing: 0.01em;
+  color: var(--ice);
+  white-space: nowrap;
+}
+
+.proof-main {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% - 20px);
+  margin-top: 0;
+  max-width: 30em;
+  color: rgba(244, 248, 255, 0.86);
+  opacity: 0;
+  transition: opacity 0.9s ease;
+}
+
+body.finale.headline-on:not(.cover) .proof-main {
+  opacity: 1;
+}
+
+body:not(.cover) .headline .proof {
+  display: none;
 }

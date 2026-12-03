@@ -4,15 +4,14 @@ import NightshiftCore
 struct StageView: View {
     let model: AppModel
     @FocusState private var askFocused: Bool
-    @State private var pointerToken = 0
-    @State private var pointerAwake = false
+    @State private var laidOut = false
 
     var body: some View {
         GeometryReader { geo in
             let scale = TypeScale.forSize(geo.size, compact: false)
             let layout = StageLayout(size: geo.size, scale: scale)
             let task = model.stageTask
-            let picture = model.stagePicture
+            let picture = model.pictures.presents(model.stagePicture)
             let phase = picture.map { model.pictures.phase($0) }
             let clearing = picture != nil && (phase != .finished || model.stageOpen)
             let resting = task == nil
@@ -21,26 +20,31 @@ struct StageView: View {
             let asking = (resting || askFocused || !model.askDraft.isEmpty) && !clearing && !covered
             let settled = task?.state == .done || task?.state == .failed
             let assembling = picture != nil && phase == .assembling
-            let exclusions = layout.exclusions(resting: resting)
+            let dimmed = picture != nil ? assembling : model.stageOpen
+            let storyRect = CGRect(x: layout.columnRect.minX, y: layout.columnRect.minY, width: layout.columnRect.width * 0.9, height: 230 * scale.unit)
+            let markRect = CGRect(x: layout.mastheadRect.minX, y: layout.mastheadRect.minY, width: 220 * scale.unit, height: 40 * scale.unit)
+            let cornerRect = CGRect(x: layout.footerRect.maxX - 260 * scale.unit, y: layout.cornerY, width: 260 * scale.unit, height: 24 * scale.unit)
+            let exclusions = layout.exclusions(resting: resting) + WorkTrace.labelZones(layout, task: task)
             ZStack(alignment: .topLeading) {
-                SkyLayer(model: model, calm: picture != nil || covered ? [] : layout.calmZones(resting: resting, settled: settled, asking: asking, draft: !model.askDraft.isEmpty))
-
-                if assembling {
-                    StippleField(density: 0.74, feather: 0)
-                        .transition(.opacity)
-                }
+                SkyLayer(model: model, calm: !laidOut || covered ? [] : picture != nil ? (clearing ? layout.countZone : []) : layout.calmZones(resting: resting, settled: settled, asking: asking, draft: !model.askDraft.isEmpty) + WorkTrace.calm(layout, task: task), clear: !laidOut || covered || picture != nil || model.stageOpen ? [] : layout.calmZones(resting: resting, settled: settled, asking: asking, draft: !model.askDraft.isEmpty), size: geo.size, dim: dimmed)
 
                 if let picture, let phase {
                     PictureLayer(plan: picture, store: model.pictures, phase: phase, avoid: [layout.countRect])
                         .opacity(model.showJoin ? 0.25 : 1)
                         .transition(.opacity)
+                    Ink.navy
+                        .opacity(phase == .finished && !model.stageOpen && !model.showJoin ? 0.45 : 0)
+                        .animation(.easeInOut(duration: 0.9), value: phase == .finished)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .allowsHitTesting(false)
                 }
 
                 StarLabels(model: model, exclusions: exclusions)
                     .opacity(covered || picture != nil || settled ? 0 : 1)
 
                 Masthead(model: model, resting: resting)
-                    .inked()
+                    .inked(on: model.pictures.ground(picture, screen: markRect, in: geo.size))
+                    .stippled(picture != nil && phase == .finished && model.pictures.ground(picture, screen: markRect, in: geo.size) == .dark ? 0.3 : 0, reach: 14, feather: 22)
                     .frame(width: layout.mastheadRect.width, alignment: .leading)
                     .offset(x: layout.mastheadRect.minX, y: layout.mastheadRect.minY)
                     .opacity(clearing || detail ? 0 : 1)
@@ -53,13 +57,15 @@ struct StageView: View {
                     .allowsHitTesting(resting && !covered)
 
                 if let task, !clearing {
-                    TaskStory(task: task, model: model, scrim: picture == nil ? 0 : model.pictures.scrim(picture))
+                    TaskStory(task: task, model: model, scrim: picture == nil ? 0 : model.pictures.scrim(picture), ground: model.pictures.ground(picture, screen: storyRect, in: geo.size))
                         .id(task.id)
                         .frame(width: layout.columnRect.width, alignment: .topLeading)
                         .offset(x: layout.columnRect.minX, y: layout.columnRect.minY)
                         .opacity(covered ? 0 : 1)
                         .transition(.opacity)
                 }
+
+                WorkTrace(model: model, task: task, layout: layout, yields: covered || asking || picture != nil)
 
                 AskLine(model: model, size: 26, focus: $askFocused)
                     .inked()
@@ -69,10 +75,21 @@ struct StageView: View {
                     .opacity(asking ? 1 : 0)
                     .allowsHitTesting(asking)
 
-                FooterLine(model: model, resting: resting, onPicture: picture != nil)
+                if settled, !covered, !clearing, task != nil {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .frame(width: geo.size.width, height: geo.size.height * 0.36)
+                        .offset(y: geo.size.height * 0.64)
+                        .onTapGesture {
+                            model.beginQuestion()
+                            askFocused = true
+                        }
+                }
+
+                FooterLine(model: model, resting: resting, ground: model.pictures.ground(picture, screen: cornerRect, in: geo.size))
                     .frame(width: layout.footerRect.width, alignment: .trailing)
                     .offset(x: layout.footerRect.minX, y: picture != nil ? layout.cornerY : layout.footerRect.minY)
-                    .opacity(clearing || detail || (picture != nil && !hintsAwake) ? 0 : 1)
+                    .opacity(clearing || detail ? 0 : 1)
                     .allowsHitTesting(!clearing && !detail)
 
                 if let picture, clearing {
@@ -85,7 +102,7 @@ struct StageView: View {
                 }
 
                 if model.showJoin {
-                    StippleField(density: 0.74, feather: 0)
+                    Ink.navy.opacity(0.6)
                         .transition(.opacity)
                     JoinOverlay(model: model)
                         .transition(.opacity)
@@ -98,11 +115,10 @@ struct StageView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .environment(\.typeScale, scale)
-            .onContinuousHover { phase in
-                guard case .active = phase else { return }
-                wakePointer()
+            .task {
+                try? await Task.sleep(for: .milliseconds(600))
+                laidOut = true
             }
-            .animation(Motion.quick, value: pointerAwake)
             .animation(Motion.settle, value: model.showJoin)
             .animation(Motion.quick, value: detail)
             .animation(Motion.clear, value: clearing)
@@ -117,26 +133,6 @@ struct StageView: View {
         #if os(macOS)
         .background(StageKeys(model: model, askFocused: $askFocused))
         #endif
-    }
-}
-
-extension StageView {
-    var hintsAwake: Bool {
-        #if os(macOS)
-        return pointerAwake
-        #else
-        return true
-        #endif
-    }
-
-    func wakePointer() {
-        pointerToken += 1
-        let token = pointerToken
-        if !pointerAwake { pointerAwake = true }
-        Task {
-            try? await Task.sleep(for: .seconds(3))
-            if token == pointerToken { pointerAwake = false }
-        }
     }
 }
 
@@ -181,7 +177,7 @@ struct StageLayout {
 
     var columnRect: CGRect {
         let top = portrait ? size.height * 0.24 : size.height * 0.3
-        let width = portrait ? size.width - margin * 2 : min(size.width - margin * 2, max(size.width * 0.58, 820 * scale.unit))
+        let width = portrait ? size.width - margin * 2 : min(size.width - margin * 2, max(size.width * 0.54, 700 * scale.unit))
         return CGRect(x: margin, y: top, width: width, height: max(200, askLineRect.minY - 40 * scale.unit - top))
     }
 
@@ -197,9 +193,20 @@ struct StageLayout {
             let lift = (draft ? 150 : 64) * scale.unit
             zones.append(CGRect(x: askRect.minX - 40 * scale.unit, y: askRect.maxY - lift, width: askRect.width + 80 * scale.unit, height: lift + 16 * scale.unit))
         }
-        return zones.map { zone in
-            CGRect(x: zone.minX / size.width, y: zone.minY / size.height, width: zone.width / size.width, height: zone.height / size.height)
+        guard size.width > 200, size.height > 200 else { return [] }
+        return zones.compactMap { zone in
+            let unit = CGRect(x: zone.minX / size.width, y: zone.minY / size.height, width: zone.width / size.width, height: zone.height / size.height)
+                .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            guard !unit.isNull, unit.width > 0.01, unit.height > 0.01, unit.width * unit.height < 0.5 else { return nil }
+            return unit
         }
+    }
+
+    var countZone: [CGRect] {
+        guard size.width > 200, size.height > 200 else { return [] }
+        let zone = countRect.insetBy(dx: -24 * scale.unit, dy: -18 * scale.unit)
+        return [CGRect(x: zone.minX / size.width, y: zone.minY / size.height, width: zone.width / size.width, height: zone.height / size.height)
+            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))]
     }
 
     func exclusions(resting: Bool) -> [CGRect] {
@@ -211,7 +218,7 @@ struct StageLayout {
         if resting {
             rects.append(walletRect.insetBy(dx: -12, dy: -12))
         } else {
-            rects.append(CGRect(x: 0, y: 0, width: size.width * 0.6, height: size.height))
+            rects.append(CGRect(x: 0, y: columnRect.minY - 24 * scale.unit, width: columnRect.maxX, height: 236 * scale.unit))
         }
         return rects
     }
@@ -310,11 +317,11 @@ struct WalletBlock: View {
                         Button { checkout(pack) } label: {
                             VStack(alignment: .trailing, spacing: scale.pt(3)) {
                                 Text(String(format: "$%.0f", Double(pack.priceCents) / 100))
-                                    .font(scale.mono(24, .medium))
+                                    .font(scale.mono(30, .medium))
                                     .foregroundStyle(Ink.primary)
                                 Text(opening == pack.id ? "opening Creem" : Credits.amount(pack.creditMicros))
-                                    .font(scale.mono(12))
-                                    .foregroundStyle(Ink.secondary)
+                                    .font(scale.mono(14))
+                                    .foregroundStyle(Ink.primary)
                             }
                         }
                         .buttonStyle(QuietButtonStyle())
@@ -322,8 +329,8 @@ struct WalletBlock: View {
                     }
                 }
                 Text("pay with Creem in the browser  ·  \(Credits.rateLine)")
-                    .font(scale.sans(12))
-                    .foregroundStyle(Ink.tertiary)
+                    .font(scale.sans(14, .medium))
+                    .foregroundStyle(Ink.primary.opacity(0.9))
             }
         }
     }
@@ -372,7 +379,13 @@ enum DeviceWords {
         #endif
     }
 
-    static func doing(worker: LocalWorker, lending: Bool, includePreparing: Bool = true) -> String {
+    static func paused(_ status: DeviceStatus, onlyWhenCharging: Bool) -> String {
+        guard status.charging == false else { return "paused · in use" }
+        if let battery = status.battery, battery < 0.2 { return "paused · battery low" }
+        return onlyWhenCharging ? "paused · not charging" : "paused · in use"
+    }
+
+    static func doing(worker: LocalWorker, lending: Bool, onlyWhenCharging: Bool = false, includePreparing: Bool = true) -> String {
         if !lending { return "resting" }
         if let preparing = worker.preparing { return includePreparing ? preparing : "getting ready to lend" }
         if !worker.connected { return "looking for the pool" }
@@ -381,7 +394,7 @@ enum DeviceWords {
         }
         switch worker.status.state {
         case .away:
-            return worker.status.charging == false ? "paused · on battery" : "paused · in use"
+            return paused(worker.status, onlyWhenCharging: onlyWhenCharging)
         case .busy:
             return "working"
         case .idle:
@@ -393,14 +406,14 @@ enum DeviceWords {
 struct FooterLine: View {
     let model: AppModel
     var resting = true
-    var onPicture = false
+    var ground = Ground.dark
     @Environment(\.typeScale) private var scale
 
     var body: some View {
         HStack(spacing: scale.pt(26)) {
             if model.snapshot != nil, !model.isFixture, !model.connected {
                 Text("reconnecting")
-                    .foregroundStyle(onPicture ? Ink.navy : Ink.warm)
+                    .foregroundStyle(Ink.warm)
             }
             if model.showJoin {
                 hint("close", key: "J") { model.showJoin = false }
@@ -408,21 +421,20 @@ struct FooterLine: View {
                 hint("join", key: "J") { model.showJoin = true }
             } else if model.stageTask?.state == .done {
                 hint("details", key: "D") { model.toggleDetail() }
-                hint("new question", key: "esc") { model.dismissTask() }
+                hint("type a new question", key: "esc") { model.dismissTask() }
             } else if model.stageTask?.state == .failed {
                 hint("new question", key: "esc") { model.dismissTask() }
             }
         }
-        .font(scale.sans(14, .semibold))
+        .font(scale.sans(16, .semibold))
         .lineLimit(1)
         .fixedSize()
-        .inked(onPicture ? 0 : 1)
+        .inked(on: ground)
     }
 
     private func hint(_ word: String, key: String, action: @escaping () -> Void) -> some View {
         Button(DeviceWords.keyed(word, key: key), action: action)
             .buttonStyle(QuietButtonStyle())
-            .foregroundStyle(onPicture ? Ink.navy.opacity(0.9) : Ink.primary.opacity(0.7))
-            .quietHover()
+            .foregroundStyle(Ink.primary)
     }
 }

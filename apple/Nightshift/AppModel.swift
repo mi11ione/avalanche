@@ -18,6 +18,11 @@ struct WorkLogItem: Identifiable, Equatable {
     var paidMicros: Micros?
 }
 
+struct StarCheck: Equatable {
+    var text: String
+    var at: Date
+}
+
 struct StarGain: Equatable {
     var micros: Micros
     var at: Date
@@ -71,6 +76,7 @@ final class AppModel {
     var askDraft = ""
     private(set) var gains: [String: StarGain] = [:]
     private(set) var spotlights: [String: Date] = [:]
+    private(set) var checks: [String: StarCheck] = [:]
 
     static let spotlightSeconds: TimeInterval = 4.5
 
@@ -161,7 +167,7 @@ final class AppModel {
 
     var stageTask: TaskView? {
         let tasks = tasksNewestFirst
-        if let id = focusedTaskId, let task = tasks.first(where: { $0.id == id }) { return task }
+        if let id = focusedTaskId { return tasks.first { $0.id == id } }
         guard let newest = tasks.first, newest.id != dismissedTaskId else { return nil }
         return newest
     }
@@ -203,8 +209,24 @@ final class AppModel {
         SkyScene(nodes: skyNodes, pulses: pulses, energy: energy, thinking: thinking)
     }
 
-    func skyScene(calm: [CGRect]) -> SkyScene {
-        SkyScene(nodes: skyNodes, pulses: pulses, energy: energy, thinking: thinking, calmZones: Array(calm.prefix(8)))
+    func skyScene(calm: [CGRect], clear: [CGRect] = [], in size: CGSize? = nil, hideSelf: Bool = false, starsOnly: Bool = false) -> SkyScene {
+        if starsOnly {
+            return SkyScene(nodes: [], pulses: [], energy: 0, thinking: false, calmZones: Array(calm.prefix(8)))
+        }
+        var nodes = hideSelf ? skyNodes.filter { !$0.isSelf } : skyNodes
+        if let size, size.width > 200, size.height > 200, !clear.isEmpty {
+            let zones = clear.map { CGRect(x: $0.minX * size.width, y: $0.minY * size.height, width: $0.width * size.width, height: $0.height * size.height) }
+            for _ in 0..<3 {
+                let positions = SkyLayout.positions(for: nodes, in: size)
+                let hidden = Set(nodes.filter { node in
+                    guard !node.isSelf, let point = positions[node.id] else { return false }
+                    return zones.contains { $0.insetBy(dx: -14, dy: -14).contains(point) }
+                }.map(\.id))
+                if hidden.isEmpty { break }
+                nodes.removeAll { hidden.contains($0.id) }
+            }
+        }
+        return SkyScene(nodes: nodes, pulses: pulses, energy: energy, thinking: thinking, calmZones: Array(calm.prefix(8)))
     }
 
     var handle: String { store.handle }
@@ -216,7 +238,7 @@ final class AppModel {
                 id: device.id,
                 kind: SkyNodeKind(rawValue: device.caps.kind.rawValue) ?? .web,
                 online: device.online,
-                activity: device.currentJobId == nil ? 0.12 : 1,
+                activity: device.currentJobId == nil ? 0.05 : 1,
                 isSelf: !me.isEmpty && device.id == me
             )
         }
@@ -228,6 +250,7 @@ final class AppModel {
     }
 
     private var targetEnergy: Float {
+        if let forced = fixture?.forcedEnergy { return forced }
         let online = (snapshot?.devices ?? []).filter(\.online)
         guard !online.isEmpty else { return 0 }
         let busy = online.filter { $0.currentJobId != nil }.count
@@ -269,10 +292,23 @@ final class AppModel {
             if lastEarned[device.id] != device.earnedMicros { lastEarned[device.id] = device.earnedMicros }
             let job = device.online ? device.currentJobId ?? "" : ""
             if lastJob[device.id] != job {
+                if let before = lastJob[device.id], !before.isEmpty, let done = self.job(before), done.state == .accepted {
+                    let partner = done.attempts.first { $0.state == .accepted && $0.deviceId != device.id }
+                    let text: String
+                    if done.kind == .gpu {
+                        text = partner.flatMap { self.device($0.deviceId)?.caps.name }.map { "✓ matched \($0)" } ?? "✓ accepted"
+                    } else {
+                        text = "✓ quote checked"
+                    }
+                    checks[device.id] = StarCheck(text: text, at: now)
+                }
                 lastJob[device.id] = job
                 if !job.isEmpty { spotlights[device.id] = now }
             }
             if let gain = gains[device.id], gain.at == now { spotlights[device.id] = now }
+        }
+        if checks.contains(where: { now.timeIntervalSince($0.value.at) > 1.3 }) {
+            checks = checks.filter { now.timeIntervalSince($0.value.at) <= 1.3 }
         }
         if spotlights.contains(where: { now.timeIntervalSince($0.value) > Self.spotlightSeconds }) {
             spotlights = spotlights.filter { now.timeIntervalSince($0.value) <= Self.spotlightSeconds }
@@ -291,6 +327,29 @@ final class AppModel {
         showJoin = false
         showDetail = false
         askDraft = Self.stagePrompt
+    }
+
+    func beginQuestion(_ typed: String = "") {
+        if stageTask != nil { dismissTask() }
+        showPacks = false
+        askDraft += typed
+    }
+
+    func advanceShow() {
+        if showJoin {
+            showJoin = false
+            return
+        }
+        guard !stageOpen, !submitting else { return }
+        showDetail = false
+        showPacks = false
+        askDraft = ""
+        Task { _ = await submit(Self.stagePrompt) }
+    }
+
+    func reopenJoin() {
+        showDetail = false
+        showJoin = true
     }
 
     func toggleDetail() {
@@ -401,6 +460,11 @@ final class AppModel {
     var ownerName: String {
         get { store.ownerName }
         set { store.ownerName = newValue }
+    }
+
+    var onlyWhenCharging: Bool {
+        get { store.onlyWhenCharging }
+        set { store.onlyWhenCharging = newValue }
     }
 
     var lendWhileActive: Bool {

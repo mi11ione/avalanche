@@ -123,10 +123,17 @@ public actor DashClient {
         }
     }
 
+    public func reconnectNow() {
+        guard let task = socket, !stopped else { return }
+        task.cancel(with: .goingAway, reason: nil)
+        task.cancel()
+    }
+
     private func keepAlive(_ task: URLSessionWebSocketTask) {
         guard socket === task else { return }
         if Date().timeIntervalSince(lastHeard) > 15 {
             task.cancel(with: .goingAway, reason: nil)
+            task.cancel()
             return
         }
         task.sendPing { [weak self] error in

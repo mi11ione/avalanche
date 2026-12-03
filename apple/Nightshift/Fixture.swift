@@ -174,6 +174,7 @@ final class FixtureWorld {
     var lending = true
     var worker: LocalWorker
     var packs: [CreditPack]
+    @ObservationIgnored var forcedEnergy: Float?
     @ObservationIgnored var tiles: FixtureTiles?
     @ObservationIgnored var render: FixtureRender?
     @ObservationIgnored private var nextPulse = Date()
@@ -251,6 +252,9 @@ final class FixtureWorld {
             return FixtureWorld(snapshot: snapshot, worker: idle, packs: packs)
         }
         let world = FixtureWorld(snapshot: snapshot, worker: worker, packs: packs)
+        if let flag = ProcessInfo.processInfo.arguments.firstIndex(of: "--fixture-energy"), flag + 1 < ProcessInfo.processInfo.arguments.count {
+            world.forcedEnergy = Float(ProcessInfo.processInfo.arguments[flag + 1])
+        }
         let ordered = ProcessInfo.processInfo.arguments
         if let flag = ordered.firstIndex(of: "--fixture-render") {
             let given = flag + 1 < ordered.count && !ordered[flag + 1].hasPrefix("-") ? ordered[flag + 1] : nil
@@ -316,7 +320,13 @@ extension FixtureWorld {
         for index in snapshot.devices.indices { snapshot.devices[index].currentJobId = nil }
 
         let gpuDevices = snapshot.devices.filter { $0.online && $0.caps.kind != .cloud && $0.caps.gpu != nil }
-        let keys = FixtureRender.order(width: width, height: height, tilesX: 8, tilesY: 6)
+        var grid = [8, 6]
+        let launch = ProcessInfo.processInfo.arguments
+        if let flag = launch.firstIndex(of: "--fixture-grid"), flag + 1 < launch.count {
+            let given = launch[flag + 1].split(separator: "x").compactMap { Int($0) }
+            if given.count == 2, given[0] > 0, given[1] > 0 { grid = given }
+        }
+        let keys = FixtureRender.order(width: width, height: height, tilesX: grid[0], tilesY: grid[1])
         let schedule = FixtureRender.schedule(keys: keys, devices: gpuDevices, phoneId: selfId)
 
         func attempt(_ lease: String, _ device: String, _ state: String, _ t: Double, _ ms: Double? = nil) -> [String: Any] {
@@ -344,7 +354,7 @@ extension FixtureWorld {
         for (index, night) in ["Saturday", "Sunday"].enumerated() {
             jobs.append([
                 "id": "j_n\(index)", "taskId": FixtureRender.taskId, "key": "g2\(index)", "kind": "gpu",
-                "title": "\(night) night at Kaamos Lodge · 1M nights", "round": 2, "state": "accepted",
+                "title": "\(night) night at Kaamos Lodge · 1M nights", "round": 2, "state": ProcessInfo.processInfo.arguments.contains("--fixture-sim-open") ? "running" : "accepted",
                 "requires": ["gpu": true], "priceMicros": 40,
                 "attempts": [attempt("ls_n\(index)a", "d_self", "accepted", createdAt + 9000), attempt("ls_n\(index)b", "d_ipad1", "accepted", createdAt + 9000)],
                 "verification": ["method": "redundancy", "ok": true, "detail": "2 devices agree within tolerance 0"],

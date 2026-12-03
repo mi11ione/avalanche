@@ -207,6 +207,21 @@ function two(hour: number): string {
   return String(hour).padStart(2, "0");
 }
 
+export function nightsNamedIn(prompt: string, now: Date): string[] {
+  const today = now.toISOString().slice(0, 10);
+  const text = prompt.toLowerCase();
+  const found: { at: number; date: string }[] = [];
+  WEEKDAYS.forEach((name, day) => {
+    const at = text.search(new RegExp(`\\b${name.toLowerCase()}\\b`));
+    if (at >= 0) found.push({ at, date: addDays(today, (day - now.getUTCDay() + 7) % 7) });
+  });
+  const tonight = text.search(/\btonight\b/);
+  if (tonight >= 0) found.push({ at: tonight, date: today });
+  const tomorrow = text.search(/\btomorrow\b/);
+  if (tomorrow >= 0) found.push({ at: tomorrow, date: addDays(today, 1) });
+  return [...new Set(found.sort((a, b) => a.at - b.at).map((entry) => entry.date))];
+}
+
 export function weekdayOf(date: string): string {
   return WEEKDAYS[new Date(date + "T12:00:00Z").getUTCDay()]!;
 }
@@ -421,7 +436,7 @@ export function threeDayFirstDate(texts: string[], near?: string): string | null
 
 export function threeDayRows(quotes: string[]): Map<number, number[]> {
   const rows = new Map<number, number[]>();
-  const pattern = /\b(\d{2})-(\d{2})\s*UT\s+(\d(?:\.\d+)?)(?:\s*\(G\d\))?\s+(\d(?:\.\d+)?)(?:\s*\(G\d\))?\s+(\d(?:\.\d+)?)/g;
+  const pattern = /\b(\d{2})-(\d{2})\s*UT\s+(\d\.\d{2})(?:\s*\(G\d\))?\s+(\d\.\d{2})(?:\s*\(G\d\))?\s+(\d\.\d{2})(?!\d)/g;
   for (const quote of quotes)
     for (const m of quote.matchAll(pattern)) {
       const start = Number(m[1]);
@@ -554,108 +569,7 @@ export function skyInputs(context: SkyContext, jobs: JobView[], now = new Date()
 }
 
 export function windowLabel(night: SkyNight, w: number): string {
-  const start = night.windows[w]!.localStart;
+  const index = Number.isInteger(w) ? Math.min(Math.max(w, 0), night.windows.length - 1) : 0;
+  const start = night.windows[index]!.localStart;
   return `${two(start)}:00-${two((start + 3) % 24)}:00`;
-}
-
-export interface PastIssue {
-  slot: string;
-  asOf: string;
-  firstDate: string;
-  url: string;
-}
-
-const ISSUE_MINUTES = [30, 12 * 60 + 30];
-
-export function pastIssues(versions: string[], now: Date, nights: SkyNight[], max = 3): PastIssue[] {
-  const dayMs = 86400000;
-  const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const slots: number[] = [];
-  for (let d = -4; d <= 0; d++) for (const minutes of ISSUE_MINUTES) if (midnight + d * dayMs + minutes * 60000 <= now.getTime()) slots.push(midnight + d * dayMs + minutes * 60000);
-  slots.sort((a, b) => a - b);
-  const captures = versions.map((text) => ({ text, at: Date.parse(text) })).filter((v) => Number.isFinite(v.at));
-  const wanted = new Set(nights.flatMap((night) => night.windows.filter((w) => w.dark).map((w) => w.utDate)));
-  const out: PastIssue[] = [];
-  for (let i = slots.length - 2; i >= 0 && out.length < max; i--) {
-    const inSlot = captures.filter((c) => c.at >= slots[i]! + 10 * 60000 && c.at < slots[i + 1]!).sort((a, b) => b.at - a.at);
-    if (!inSlot.length) continue;
-    const firstDate = new Date(slots[i]!).toISOString().slice(0, 10);
-    if (![0, 1, 2].some((k) => wanted.has(addDays(firstDate, k)))) continue;
-    out.push({ slot: new Date(slots[i]!).toISOString(), asOf: inSlot[0]!.text, firstDate, url: "" });
-  }
-  return out.reverse();
-}
-
-export function coreRows(night: SkyNight): number[] {
-  return night.windows.slice(1, 3).map((window) => window.utStart);
-}
-
-export function pastIssueRead(issue: PastIssue, rows: number[]): JobSpec {
-  const labels = rows.map((start) => `${two(start)}-${two((start + 3) % 24)}UT`);
-  const wanted = rows.map((start, i) => `the whole row that starts with "${labels[i]}"${start === 0 ? " (the first row of the table)" : start === 21 ? " (the last row of the table)" : ""}`);
-  return {
-    key: `opt-tm-${issue.slot.slice(0, 16)}`,
-    title: `Kp as issued ${issue.slot.slice(5, 10)} ${issue.slot.slice(11, 16)} UTC · Time Machine`,
-    kind: "read",
-    payload: {
-      url: issue.url,
-      question: `NOAA 3-day forecast. Only the table "NOAA Kp index breakdown" matters. Quote ${listed([`the line that starts "NOAA Kp index breakdown"`, ...wanted])}.`,
-      fields: [TABLE_DATES_FIELD, ...rows.map(rowField)],
-      maxChars: 6000,
-    },
-  };
-}
-
-export interface ForecastHistory {
-  night: number;
-  points: { label: string; kp: number }[];
-  spreadSd: number | null;
-}
-
-function issueLabel(slot: string): string {
-  return `${weekdayOf(slot.slice(0, 10))}'s ${slot.slice(11, 16)} UTC issue`;
-}
-
-export function forecastHistory(context: SkyContext, issues: PastIssue[], jobs: JobView[], live: NightInputs[]): ForecastHistory[] {
-  const perIssue = issues.flatMap((issue) => {
-    const finding = findings(jobs, `opt-tm-${issue.slot.slice(0, 16)}`)[0];
-    if (!finding) return [];
-    const quotes = quotesOf([finding]);
-    const firstDate = threeDayFirstDate([...quotes, String(finding.fields[TABLE_DATES_FIELD] ?? "")], issue.firstDate);
-    if (!firstDate || firstDate !== issue.firstDate) return [];
-    return [{ issue, firstDate, rows: threeDayRows(quotes) }];
-  });
-  return context.nights.map((night, n) => {
-    const core = night.windows.slice(1, 3).filter((window) => window.dark);
-    const points: { label: string; kp: number }[] = [];
-    for (const read of perIssue) {
-      const values = core.flatMap((window) => {
-        const column = dayIndex(window.utDate, read.firstDate);
-        const row = read.rows.get(window.utStart);
-        return row && column >= 0 && column <= 2 ? [row[column]!] : [];
-      });
-      if (values.length === core.length && values.length) points.push({ label: issueLabel(read.issue.slot), kp: Math.max(...values) });
-    }
-    const liveValues = core.flatMap((window) => {
-      const w = night.windows.indexOf(window);
-      return live[n]!.kpSource[w] === "3-day forecast" ? [live[n]!.kp[w]!] : [];
-    });
-    if (!points.length || liveValues.length !== core.length) return { night: n, points: [], spreadSd: null };
-    points.push({ label: "today", kp: Math.max(...liveValues) });
-    const mean = points.reduce((a, p) => a + p.kp, 0) / points.length;
-    const sd = Math.sqrt(points.reduce((a, p) => a + (p.kp - mean) ** 2, 0) / Math.max(1, points.length - 1));
-    return { night: n, points, spreadSd: points.length >= 3 ? Math.min(1.5, Math.max(0.3, sd)) : null };
-  });
-}
-
-export function historyLine(context: SkyContext, history: ForecastHistory[]): string {
-  const chosen = history.find((h) => h.night === 0 && h.points.length >= 2) ?? history.find((h) => h.points.length >= 2);
-  if (!chosen) return "";
-  const night = context.nights[chosen.night]!;
-  const first = chosen.points[0]!;
-  const last = chosen.points.at(-1)!;
-  const verb = last.kp > first.kp + 0.005 ? "rose" : last.kp < first.kp - 0.005 ? "fell" : "held";
-  const middle = chosen.points.slice(1, -1).map((p) => `${p.kp.toFixed(2)} in ${p.label}`);
-  const span = verb === "held" ? `held at Kp ${last.kp.toFixed(2)} from ${first.label} to today` : `${verb} from Kp ${first.kp.toFixed(2)} in ${first.label} to ${last.kp.toFixed(2)} today`;
-  return `Through Keenable's Time Machine: the forecast for ${night.weekday} night ${span}${middle.length ? ` (${middle.join(", ")} in between)` : ""}.`;
 }

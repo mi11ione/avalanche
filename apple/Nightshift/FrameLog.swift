@@ -56,9 +56,11 @@ final class SkyDrawProbe: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         let start = CACurrentMediaTime()
+        _ = view.currentDrawable
+        let acquired = CACurrentMediaTime()
         inner.draw(in: view)
         let end = CACurrentMediaTime()
-        if last > 0 { writer.row(start, "sky\(tag)", (start - last) * 1000, (end - start) * 1000) }
+        if last > 0 { writer.row(start, "sky\(tag)", (start - last) * 1000, (end - start) * 1000, String(format: "%.3f", (acquired - start) * 1000)) }
         last = start
     }
 }
@@ -88,6 +90,25 @@ final class FrameLog: NSObject {
     private var lastTaskState = ""
     private var lastJobId = ""
     private var lastEnergyBucket = -1
+    private var jobSkyFPS: Int?
+
+    private func setSkyRate(busy: Bool) {
+        guard let fps = jobSkyFPS else { return }
+        let rate = busy ? fps : 60
+        for view in skyViews() { view.preferredFramesPerSecond = rate }
+        writer.row(CACurrentMediaTime(), "mark", Double(rate), 0, "sky.rate")
+    }
+
+    private func skyViews() -> [MTKView] {
+        #if os(macOS)
+        let roots = (NSApp?.windows ?? []).compactMap(\.contentView)
+        #else
+        let roots = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        #endif
+        var found: [MTKView] = []
+        for root in roots { collect(root, into: &found) }
+        return found
+    }
 
     init(path: String, model: AppModel) {
         writer = FrameLogWriter(path: path)
@@ -110,13 +131,21 @@ final class FrameLog: NSObject {
                 writer.row(now, "mark", value ? 1 : 0, 0, "dash.connected")
             }
         }
+        let arguments = ProcessInfo.processInfo.arguments
+        if let index = arguments.firstIndex(of: "--frame-log-sky"), index + 1 < arguments.count, let fps = Int(arguments[index + 1]) {
+            jobSkyFPS = fps
+        }
         let previousWorker = model.store.onWorkerEvent
-        model.store.onWorkerEvent = { event in
+        model.store.onWorkerEvent = { [weak self] event in
             previousWorker?(event)
             let now = CACurrentMediaTime()
             switch event {
-            case .assigned(let job): writer.row(now, "mark", 0, 0, "job.start \(job.kind) \(job.title)")
-            case .finished(_, let title, let ok, _, let ms): writer.row(now, "mark", ms, ok ? 1 : 0, "job.finish \(title)")
+            case .assigned(let job):
+                writer.row(now, "mark", 0, 0, "job.start \(job.kind) \(job.title)")
+                MainActor.assumeIsolated { self?.setSkyRate(busy: true) }
+            case .finished(_, let title, let ok, _, let ms):
+                writer.row(now, "mark", ms, ok ? 1 : 0, "job.finish \(title)")
+                MainActor.assumeIsolated { self?.setSkyRate(busy: false) }
             case .settled: writer.row(now, "mark", 0, 0, "job.settled")
             case .status(let status): writer.row(now, "mark", 0, 0, "worker.status \(status)")
             default: break
@@ -203,14 +232,7 @@ final class FrameLog: NSObject {
     }
 
     private func wrapSkyViews(_ now: CFTimeInterval) {
-        #if os(macOS)
-        let roots = NSApp.windows.compactMap(\.contentView)
-        #else
-        let roots = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
-        #endif
-        var found: [MTKView] = []
-        for root in roots { collect(root, into: &found) }
-        for view in found {
+        for view in skyViews() {
             if view.delegate is SkyDrawProbe { continue }
             guard let inner = view.delegate else { continue }
             let probe = SkyDrawProbe(inner: inner, writer: writer, tag: probes.count)

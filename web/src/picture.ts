@@ -1,5 +1,5 @@
 import type { GpuPayload, GpuResult, JobView, Snapshot, TaskView } from "../../shared/protocol";
-import { dotCssPx, palette, threshold } from "./stipple";
+import { dotCssPx, threshold } from "./stipple";
 
 export interface TileGeometry {
   width: number;
@@ -27,11 +27,14 @@ interface Fill {
 const tileKey = /^img:([^:]+):(\d+)x(\d+):(\d+),(\d+),(\d+),(\d+)$/;
 const activeStates = new Set<TaskView["state"]>(["planning", "running", "synthesizing"]);
 const recentMs = 180000;
+const slimRestMs = 2500;
+const wakeGapMs = 900;
+const legacyActiveMs = 4000;
 const fetchLanes = 4;
 const condenseMs = 620;
 const headlineAfterFinaleMs = 1300;
-const veilDensity = 0.74;
-const edgeTopFraction = 0.1;
+const sharpLimit = 3;
+const edgeTopFraction = 0.2;
 const edgeBottomFraction = 0.06;
 
 export function tileGeometry(payload: GpuPayload): TileGeometry | null {
@@ -144,6 +147,43 @@ async function jsonPixels(url: string, tile: TileGeometry): Promise<Uint8Clamped
   return pixels;
 }
 
+async function fetchSlim(): Promise<Snapshot | null> {
+  let body: unknown;
+  try {
+    const response = await fetch(new URL("api/pool/slim", location.origin + "/"), { cache: "no-store" });
+    if (!response.ok) return null;
+    body = await response.json();
+  } catch {
+    return null;
+  }
+  if (!body || typeof body !== "object" || !("task" in body)) return null;
+  const slim = body as { now?: unknown; task?: unknown };
+  const now = typeof slim.now === "number" ? slim.now : Date.now();
+  const task = slim.task as { id?: unknown; state?: unknown; createdAt?: unknown; finishedAt?: unknown; headline?: unknown; tiles?: unknown } | null;
+  if (!task || typeof task !== "object" || typeof task.id !== "string" || typeof task.state !== "string") return { now, tasks: [] } as unknown as Snapshot;
+  const jobs = (Array.isArray(task.tiles) ? task.tiles : []).flatMap((entry) => {
+    const tile = entry as { id?: unknown; key?: unknown; state?: unknown; png?: unknown } | null;
+    if (!tile || typeof tile.key !== "string") return [];
+    return [
+      {
+        id: typeof tile.id === "string" ? tile.id : tile.key,
+        key: tile.key,
+        state: typeof tile.state === "string" ? tile.state : "queued",
+        result: typeof tile.png === "string" && tile.png ? { png: tile.png } : undefined,
+      },
+    ];
+  });
+  const view = {
+    id: task.id,
+    state: task.state,
+    createdAt: typeof task.createdAt === "number" ? task.createdAt : 0,
+    finishedAt: typeof task.finishedAt === "number" ? task.finishedAt : undefined,
+    answer: typeof task.headline === "string" ? task.headline : undefined,
+    jobs,
+  };
+  return { now, tasks: [view] } as unknown as Snapshot;
+}
+
 function headlineOf(answer: string | undefined): string | null {
   if (!answer) return null;
   const first = answer
@@ -158,20 +198,17 @@ function metered(): boolean {
   return connection?.saveData === true || connection?.type === "cellular";
 }
 
-function inkRgb(): [number, number, number] {
-  const hex = palette.ink.slice(1);
-  return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
+function portraitNow(): boolean {
+  return document.documentElement.clientWidth < document.documentElement.clientHeight;
 }
 
 export interface PictureBounds {
   top: number;
   bottom: number;
-  reserveTop: number;
-  reserveBottom: number;
-  reserveBottomEnd: number;
 }
 
 export interface PictureHandlers {
+  task(taskId: string | null, state: string, recent: boolean): void;
   shown(on: boolean): void;
   finale(on: boolean, cover: boolean): void;
   headline(text: string | null, delayMs: number): void;
@@ -183,7 +220,6 @@ export class Picture {
   private readonly frame = document.getElementById("frame") as HTMLElement;
   private readonly canvas = document.getElementById("picture") as HTMLCanvasElement;
   private readonly mine = document.getElementById("mine") as unknown as SVGSVGElement;
-  private readonly veil = document.getElementById("veil") as HTMLCanvasElement;
   private readonly context = this.canvas.getContext("2d");
   private taskId: string | null = null;
   private group: Group | null = null;
@@ -194,6 +230,9 @@ export class Picture {
   private finished = false;
   private finaleAt = 0;
   private headline: string | null = null;
+  private seenActive: string | null = null;
+  relaxed = false;
+  private fetchedAt = -100000;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private polling = false;
   private visible = true;
@@ -205,6 +244,9 @@ export class Picture {
   private showing = false;
   private pieceAnnounced = false;
   private fit: { top: number; bottom: number } | null = null;
+  private pieces = new Map<string, { tile: TileGeometry; pixels: Uint8ClampedArray<ArrayBuffer> }>();
+  private sharp: HTMLCanvasElement | null = null;
+  private composedAs = "";
 
   constructor(
     private readonly handlers: PictureHandlers,
@@ -231,7 +273,7 @@ export class Picture {
   }
 
   wake(): void {
-    this.poll(0);
+    this.poll(Math.max(0, wakeGapMs - (performance.now() - this.fetchedAt)));
   }
 
   async showPiece(jobId: string, tile: TileGeometry, result: GpuResult): Promise<void> {
@@ -241,6 +283,7 @@ export class Picture {
       this.useGroup({ name: this.group?.name ?? "", width: tile.width, height: tile.height });
     }
     this.own = { jobId, tile, pixels };
+    this.pieces.set(jobId, { tile, pixels });
     if (!this.landed.has(jobId)) this.condense(jobId, tile, pixels);
     this.markMine(tile);
     this.reveal();
@@ -274,8 +317,9 @@ export class Picture {
   private putTile(tile: TileGeometry, pixels: Uint8ClampedArray<ArrayBuffer>, shown: number): void {
     if (!this.context) return;
     const block = this.dotInImagePixels();
-    const edgeTop = Math.max(1, tile.height * edgeTopFraction);
-    const edgeBottom = Math.max(1, tile.height * edgeBottomFraction);
+    const masked = portraitNow();
+    const edgeTop = masked ? Math.max(1, tile.height * edgeTopFraction) : 0.001;
+    const edgeBottom = masked ? Math.max(1, tile.height * edgeBottomFraction) : 0.001;
     const out = new Uint8ClampedArray(pixels.length);
     for (let y = 0; y < tile.h; y++) {
       const row = tile.y0 + y;
@@ -323,6 +367,28 @@ export class Picture {
     this.mine.classList.add("shown");
   }
 
+  tileRect(tile: TileGeometry): { left: number; top: number; width: number; height: number } {
+    const width = document.documentElement.clientWidth;
+    const height = document.documentElement.clientHeight;
+    let scale = width / tile.width;
+    let left = 0;
+    let top = Math.max(this.bounds().top + 20, height * 0.15);
+    if (width >= height) {
+      scale = Math.max(width / tile.width, height / tile.height);
+      left = Math.floor((width - Math.ceil(tile.width * scale)) / 2);
+      top = Math.floor((height - Math.ceil(tile.height * scale)) / 2);
+    }
+    return { left: left + tile.x0 * scale, top: top + tile.y0 * scale, width: tile.w * scale, height: tile.h * scale };
+  }
+
+  get finale(): boolean {
+    return this.finished && this.showing;
+  }
+
+  get revealed(): boolean {
+    return this.showing;
+  }
+
   fitRect(): { top: number; bottom: number } | null {
     return this.finished && this.showing ? this.fit : null;
   }
@@ -333,59 +399,60 @@ export class Picture {
     const width = document.documentElement.clientWidth;
     const height = document.documentElement.clientHeight;
     const portrait = width < height;
-    const bandWidth = width;
-    const bandHeight = (width * group.height) / group.width;
-    const { top } = this.bounds();
-    const bandTop = Math.max(top + 20, height * 0.15);
-    this.frame.style.width = `${bandWidth}px`;
-    this.frame.style.height = `${bandHeight}px`;
     document.body.classList.toggle("cover", !portrait);
     if (portrait) {
+      const bandHeight = (width * group.height) / group.width;
+      const { top } = this.bounds();
+      const bandTop = Math.max(top + 20, height * 0.15);
       this.fit = { top: bandTop, bottom: bandTop + bandHeight };
+      this.frame.style.width = `${width}px`;
+      this.frame.style.height = `${bandHeight}px`;
       this.frame.style.transform = `translate(0px, ${bandTop.toFixed(1)}px)`;
       document.documentElement.style.setProperty("--picture-bottom", `${(bandTop + bandHeight).toFixed(1)}px`);
     } else {
       this.fit = null;
-      const scale = Math.max(width / bandWidth, height / bandHeight);
-      const x = (width - bandWidth * scale) / 2;
-      const y = (height - bandHeight * scale) / 2;
-      this.frame.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) scale(${scale.toFixed(4)})`;
-      if (this.finished) this.drawVeil(width, height);
+      const scale = Math.max(width / group.width, height / group.height);
+      const shownWidth = Math.ceil(group.width * scale);
+      const shownHeight = Math.ceil(group.height * scale);
+      this.frame.style.width = `${shownWidth}px`;
+      this.frame.style.height = `${shownHeight}px`;
+      this.frame.style.transform = `translate(${Math.floor((width - shownWidth) / 2)}px, ${Math.floor((height - shownHeight) / 2)}px)`;
     }
-    if (this.finished) this.handlers.finale(true, !portrait);
+    if (this.finished) {
+      this.compose(portrait);
+      this.handlers.finale(true, !portrait);
+    }
   }
 
-  private drawVeil(width: number, height: number): void {
-    const cols = Math.ceil(width / dotCssPx);
-    const rows = Math.ceil(height / dotCssPx);
-    this.veil.width = cols;
-    this.veil.height = rows;
-    this.veil.style.width = `${cols * dotCssPx}px`;
-    this.veil.style.height = `${rows * dotCssPx}px`;
-    const context = this.veil.getContext("2d");
-    if (!context) return;
-    const { reserveTop, reserveBottom, reserveBottomEnd } = this.bounds();
-    const fadeRows = 34;
-    const topRows = reserveTop / dotCssPx;
-    const bottomRows = reserveBottom / dotCssPx;
-    const bottomEndRows = reserveBottomEnd / dotCssPx;
-    const image = context.createImageData(cols, rows);
-    const [r, g, b] = inkRgb();
-    for (let y = 0; y < rows; y++) {
-      const fromTop = topRows > 0 ? Math.min(1, Math.max(0, (topRows + fadeRows - y) / fadeRows)) : 0;
-      const fromBottom = Math.min(1, Math.max(0, (y - bottomRows + fadeRows) / fadeRows), Math.max(0, (bottomEndRows + fadeRows - y) / fadeRows));
-      const density = veilDensity * Math.max(fromTop, fromBottom);
-      if (density <= 0) continue;
-      for (let x = 0; x < cols; x++) {
-        if (threshold(x + 29, y + 7) >= density) continue;
-        const i = (y * cols + x) * 4;
-        image.data[i] = r;
-        image.data[i + 1] = g;
-        image.data[i + 2] = b;
-        image.data[i + 3] = 255;
-      }
+  private compose(portrait: boolean): void {
+    const group = this.group;
+    if (!group || !this.context) return;
+    const shownWidth = this.frame.getBoundingClientRect().width || group.width;
+    const deviceScale = (shownWidth * (window.devicePixelRatio || 1)) / group.width;
+    const factor = portrait ? 1 : Math.max(1, Math.min(sharpLimit, Math.ceil(deviceScale - 0.05)));
+    const signature = `${portrait}:${factor}:${this.pieces.size}`;
+    if (signature === this.composedAs) return;
+    this.composedAs = signature;
+    this.context.clearRect(0, 0, group.width, group.height);
+    for (const piece of this.pieces.values()) this.putTile(piece.tile, piece.pixels, 1);
+    this.sharp?.remove();
+    this.sharp = null;
+    this.canvas.style.imageRendering = "";
+    if (portrait) return;
+    if (factor === 1) {
+      this.canvas.style.imageRendering = "auto";
+      return;
     }
-    context.putImageData(image, 0, 0);
+    const sharp = document.createElement("canvas");
+    sharp.width = group.width * factor;
+    sharp.height = group.height * factor;
+    const context = sharp.getContext("2d");
+    if (!context) return;
+    context.imageSmoothingEnabled = false;
+    context.drawImage(this.canvas, 0, 0, sharp.width, sharp.height);
+    sharp.className = "sharp";
+    this.frame.insertBefore(sharp, this.mine);
+    this.sharp = sharp;
   }
 
   private poll(delay: number): void {
@@ -399,10 +466,17 @@ export class Picture {
   private async fetchState(): Promise<void> {
     if (this.polling || !this.visible) return;
     this.polling = true;
-    let next = metered() ? 20000 : 6000;
+    this.fetchedAt = performance.now();
+    let next = slimRestMs;
     try {
-      const response = await fetch(new URL("api/state", location.origin + "/"), { cache: "no-store" });
-      if (response.ok) next = this.absorb((await response.json()) as Snapshot) ?? next;
+      const slim = await fetchSlim();
+      if (slim) {
+        next = this.absorb(slim) ?? slimRestMs;
+      } else {
+        next = metered() ? 20000 : 6000;
+        const response = await fetch(new URL("api/state", location.origin + "/"), { cache: "no-store" });
+        if (response.ok) next = Math.max(legacyActiveMs, this.absorb((await response.json()) as Snapshot) ?? next);
+      }
     } catch {
       next = 5000;
     } finally {
@@ -413,10 +487,15 @@ export class Picture {
 
   private absorb(state: Snapshot): number | null {
     const task = state.tasks[0];
-    if (!task) return null;
+    if (!task) {
+      this.handlers.task(null, "", false);
+      return null;
+    }
     if (task.id !== this.taskId) this.reset(task.id, task.jobs.some((job) => job.id === this.own?.jobId));
     const active = activeStates.has(task.state);
-    const recent = !active && state.now - (task.finishedAt ?? task.createdAt) < recentMs;
+    if (active) this.seenActive = task.id;
+    const recent = !active && (this.seenActive === task.id || state.now - (task.finishedAt ?? task.createdAt) < recentMs);
+    this.handlers.task(task.id, task.state, recent);
     if (!active && !recent && !this.finished) return null;
 
     const tiles = task.jobs.filter((job) => job.key.startsWith("img:"));
@@ -438,7 +517,7 @@ export class Picture {
     }
 
     const waiting = this.group !== null && !this.finished;
-    if (active || waiting) return 1200;
+    if (active || waiting) return this.relaxed && active ? 2400 : 1200;
     return null;
   }
 
@@ -453,8 +532,12 @@ export class Picture {
   private reset(taskId: string, keepOwn: boolean): void {
     const own = keepOwn ? this.own : null;
     this.taskId = taskId;
+    this.relaxed = false;
     this.pieceAnnounced = own !== null;
     this.cache.clear();
+    this.sharp?.remove();
+    this.sharp = null;
+    this.composedAs = "";
     this.group = null;
     this.own = null;
     this.landed.clear();
@@ -481,6 +564,7 @@ export class Picture {
     if (own) {
       this.useGroup({ name: "", width: own.tile.width, height: own.tile.height });
       this.own = own;
+      this.pieces.set(own.jobId, own);
       this.putTile(own.tile, own.pixels, 1);
       this.markMine(own.tile);
       this.reveal();
@@ -490,6 +574,7 @@ export class Picture {
 
   private useGroup(group: Group): void {
     this.group = group;
+    this.pieces.clear();
     this.landed.clear();
     this.requested.clear();
     this.queue = [];
@@ -554,6 +639,7 @@ export class Picture {
     const group = this.group;
     if (!group || !this.context || this.landed.has(jobId)) return;
     this.landed.add(jobId);
+    if (this.own?.jobId !== jobId) this.pieces.set(jobId, { tile, pixels });
     this.covered += tile.w * tile.h;
     if (this.own?.jobId === jobId) {
       if (!this.fills.some((fill) => fill.jobId === jobId)) this.putTile(tile, pixels, 1);

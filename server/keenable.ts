@@ -19,43 +19,13 @@ export const KEENABLE_BASE = "https://api.keenable.ai/v1";
 export const FETCH_CACHE_CHARS = 50_000;
 const SEARCH_CACHE_MS = 10 * 60_000;
 const FETCH_CACHE_MS = 10 * 60_000;
+const FETCH_STALE_MS = 30 * 60_000;
 const FETCH_MAX_AGE_HOURS = 1;
 const WARM_EVERY_MS = 8 * 60_000;
 const WARM_IDLE_MS = 30 * 60_000;
 const WARM_MAX_URLS = 20;
 const SNIPPET_CHARS = 400;
 const REQUEST_TIMEOUT_MS = 25_000;
-
-export const AS_OF_PARAM = "__as_of";
-
-export function splitAsOf(raw: string): { url: string; asOf: string | null } {
-  try {
-    const parsed = new URL(raw);
-    const asOf = parsed.searchParams.get(AS_OF_PARAM);
-    if (!asOf) return { url: raw, asOf: null };
-    parsed.searchParams.delete(AS_OF_PARAM);
-    return { url: parsed.toString(), asOf };
-  } catch {
-    return { url: raw, asOf: null };
-  }
-}
-
-export function withAsOf(url: string, asOf: string): string {
-  return `${url}${url.includes("?") ? "&" : "?"}${AS_OF_PARAM}=${asOf}`;
-}
-
-export async function timeMachineVersions(apiKey: string, url: string, from: string, to: string, timeoutMs = 4000): Promise<{ enabled: boolean; versions: string[] }> {
-  const res = await fetch(`${KEENABLE_BASE}/time-machine/versions`, {
-    method: "POST",
-    headers: { "X-API-Key": apiKey, "Content-Type": "application/json" },
-    body: JSON.stringify({ url, from, to, limit: 200 }),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const json = (await res.json().catch(() => ({}))) as { code?: string; versions?: { acquired_at?: string }[] };
-  if (res.status === 403) return { enabled: false, versions: [] };
-  if (!res.ok) throw new WebError(`keenable /time-machine/versions ${res.status}: ${json.code ?? ""}`, res.status, json.code ?? "upstream");
-  return { enabled: true, versions: (json.versions ?? []).flatMap((v) => (typeof v.acquired_at === "string" ? [v.acquired_at] : [])) };
-}
 
 export function urlKey(raw: string): string {
   try {
@@ -136,15 +106,6 @@ export function createKeenable(opts: KeenableOptions): WebSource {
   }
 
   async function doFetch(url: string, sessionId?: string): Promise<WebPage> {
-    const past = splitAsOf(url);
-    if (past.asOf) {
-      const json = (await post("/time-machine/fetch", { urls: [past.url], as_of: past.asOf, content: { max_chars: FETCH_CACHE_CHARS } }, sessionId)) as {
-        results?: (KeenablePage & { status?: string })[];
-      };
-      const copy = json.results?.[0];
-      if (!copy || copy.status !== "ok") throw new WebError(`no Time Machine copy of ${past.url} as of ${past.asOf}: ${copy?.status ?? "empty"}`, 404, copy?.status ?? "empty");
-      return { url, title: copy.title ?? "", text: copy.content ?? "" };
-    }
     const body = { urls: [url], content: { max_chars: FETCH_CACHE_CHARS }, retrieval: { max_age_hours: FETCH_MAX_AGE_HOURS } };
     const json = (await post("/fetch", body, sessionId)) as {
       results?: KeenablePage[];
@@ -166,6 +127,8 @@ export function createKeenable(opts: KeenableOptions): WebSource {
     hot.set(key, { url, usedAt: Date.now() });
     while (hot.size > warmMax) hot.delete(hot.keys().next().value!);
   }
+
+  const refreshing = new Set<string>();
 
   async function refresh(key: string, url: string) {
     const started = Date.now();
@@ -204,15 +167,30 @@ export function createKeenable(opts: KeenableOptions): WebSource {
       const hit = searchCache.get(key);
       if (hit && Date.now() - hit.at < SEARCH_CACHE_MS) return hit.value;
       const value = doSearch(query, limit, sessionId);
+      if (hit && Date.now() - hit.at < FETCH_STALE_MS) {
+        value.then(
+          (results) => searchCache.set(key, { at: Date.now(), value: Promise.resolve(results) }),
+          (e: Error) => log(`keenable search "${query.slice(0, 60)}" could not be refreshed, keeping the earlier results: ${e.message}`),
+        );
+        return hit.value;
+      }
       searchCache.set(key, { at: Date.now(), value });
       value.catch(() => searchCache.delete(key));
       return value;
     },
     fetchPage(url, sessionId) {
       const key = urlKey(url);
-      if (!splitAsOf(url).asOf) touch(key, url);
+      touch(key, url);
       const hit = fetchCache.get(key);
       if (hit && Date.now() - hit.at < FETCH_CACHE_MS) return hit.value;
+      if (hit && Date.now() - hit.at < FETCH_STALE_MS) {
+        if (!refreshing.has(key)) {
+          refreshing.add(key);
+          log(`keenable serving the ${Math.round((Date.now() - hit.at) / 1000)}s old copy of ${key.slice(0, 80)} while it is fetched again`);
+          void refresh(key, url).finally(() => refreshing.delete(key));
+        }
+        return hit.value;
+      }
       const value = doFetch(url, sessionId);
       fetchCache.set(key, { at: Date.now(), value });
       value.then(

@@ -11,23 +11,66 @@ public final class MetalKernelRunner: @unchecked Sendable {
     public static let maxConcatBytes = 64 * 1024 * 1024
     public static let maxWords = 4096
     public static let firstChunk = 4096
-    public static let targetChunkSeconds = 0.03
+    public static let headlessChunkSeconds = 0.03
+    public static let interactiveChunkSeconds = 0.008
+    nonisolated(unsafe) public static var defaultChunkSeconds: Double = {
+        if let ms = ProcessInfo.processInfo.environment["NIGHTSHIFT_GPU_CHUNK_MS"].flatMap(Double.init), ms > 0 { return ms / 1000 }
+        return Bundle.main.bundleURL.pathExtension == "app" ? interactiveChunkSeconds : headlessChunkSeconds
+    }()
     public static let rawTileTransport = ProcessInfo.processInfo.environment["NIGHTSHIFT_TILE_B64"] == "1"
 
     public let device: MTLDevice
     private let queue: MTLCommandQueue
     private let lock = NSLock()
     private var pipelines: [String: MTLComputePipelineState] = [:]
+    private var compiling: [String: Task<MTLComputePipelineState, Error>] = [:]
+    private var kernelSources: [String: String] = [:]
 
-    public init?(device: MTLDevice) {
+    public func remember(kernel: String, msl: String) {
+        lock.withLock { kernelSources[kernel] = msl }
+    }
+
+    public func source(forKernel kernel: String) -> String? {
+        lock.withLock { kernelSources[kernel] }
+    }
+    private var chunkTarget: Double
+
+    public init?(device: MTLDevice, chunkSeconds: Double = MetalKernelRunner.defaultChunkSeconds) {
         guard let queue = device.makeCommandQueue() else { return nil }
         self.device = device
         self.queue = queue
+        self.chunkTarget = max(0.001, chunkSeconds)
+    }
+
+    public var chunkSeconds: Double {
+        get { lock.withLock { chunkTarget } }
+        set { lock.withLock { chunkTarget = max(0.001, newValue) } }
     }
 
     public func pipeline(for msl: String) async throws -> MTLComputePipelineState {
         let key = SHA256.hash(data: Data(msl.utf8)).map { String(format: "%02x", $0) }.joined()
-        if let cached = lock.withLock({ pipelines[key] }) { return cached }
+        let pending: Task<MTLComputePipelineState, Error> = lock.withLock {
+            if let cached = pipelines[key] { return Task { cached } }
+            if let running = compiling[key] { return running }
+            let device = device
+            let task = Task { try await Self.compile(msl, device: device) }
+            compiling[key] = task
+            return task
+        }
+        do {
+            let state = try await pending.value
+            lock.withLock {
+                pipelines[key] = state
+                compiling[key] = nil
+            }
+            return state
+        } catch {
+            lock.withLock { compiling[key] = nil }
+            throw error
+        }
+    }
+
+    private static func compile(_ msl: String, device: MTLDevice) async throws -> MTLComputePipelineState {
         let options = MTLCompileOptions()
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .precise
@@ -50,7 +93,6 @@ public final class MetalKernelRunner: @unchecked Sendable {
         guard state.maxTotalThreadsPerThreadgroup >= Self.workgroupSize else {
             throw GPUJobError.compileFailed("kernel needs too many registers for a workgroup of \(Self.workgroupSize)")
         }
-        lock.withLock { pipelines[key] = state }
         return state
     }
 
@@ -99,6 +141,7 @@ public final class MetalKernelRunner: @unchecked Sendable {
         var sums = [UInt64](repeating: 0, count: reduce == .sum ? words : 0)
         var concat = reduce == .concat ? Data(count: n * bytesPerItem) : Data()
         var chunk = min(fixedChunk.map(roundUpToWorkgroup) ?? Self.firstChunk, maxChunk)
+        let target = chunkSeconds
         var done = 0
         var lastNote = ContinuousClock.now
 
@@ -121,7 +164,7 @@ public final class MetalKernelRunner: @unchecked Sendable {
             done += count
 
             if fixedChunk == nil {
-                let scale = gpuSeconds > 0 ? Self.targetChunkSeconds / gpuSeconds : 4
+                let scale = gpuSeconds > 0 ? target / gpuSeconds : 4
                 let grown = Int(Double(count) * min(4, max(0.25, scale)))
                 chunk = max(Self.workgroupSize, min(maxChunk, grown / Self.workgroupSize * Self.workgroupSize))
             }

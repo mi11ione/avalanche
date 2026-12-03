@@ -702,16 +702,25 @@ export interface AuroraOutcome {
   cloud: number;
 }
 
+export function auroraCountsPlausible(sum: number[]): boolean {
+  if (sum.length < 44 || !sum.every((value) => Number.isInteger(value) && value >= 0)) return false;
+  const nights = sum[0]!;
+  return nights > 0 && sum.slice(1, 12).every((count) => count <= nights);
+}
+
 export function auroraOutcome(sum: number[], args: Record<string, number>): AuroraOutcome {
   const nights = sum[0] ?? 0;
   const perWindow = sum.slice(4, 12);
-  let best = 0;
+  const mask = Number.isFinite(args.darkMask) && args.darkMask! > 0 ? args.darkMask! : 0xff;
+  const allowed = (w: number) => ((mask >> w) & 1) === 1;
+  let best = Math.max(0, perWindow.findIndex((_, w) => allowed(w)));
   perWindow.forEach((count, w) => {
-    if (count > perWindow[best]!) best = w;
+    if (allowed(w) && count > perWindow[best]!) best = w;
   });
   const startHour = (((args.firstWindowUtc! + 3 * best + args.utcOffset!) % 24) + 24) % 24;
+  const share = nights > 0 ? sum[1]! / nights : 0;
   return {
-    probability: nights > 0 ? sum[1]! / nights : 0,
+    probability: Number.isFinite(share) ? Math.min(1, Math.max(0, share)) : 0,
     bestWindow: best,
     bestLabel: auroraWindowLabel(best, args),
     bestHour: (startHour + 1.5) % 24,

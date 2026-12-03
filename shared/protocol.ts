@@ -37,6 +37,7 @@ export const GPU_PARAM_USER = 3;
 export interface GpuPayload {
   wgsl: string;
   msl?: string;
+  kernel?: string;
   n: number;
   words: number;
   params: number[];
@@ -140,6 +141,19 @@ export interface TaskView {
   cost: TaskCost;
   createdAt: number;
   finishedAt?: number;
+  summary?: { jobs: number; accepted: number; devices: number };
+}
+
+export interface PoolSlim {
+  now: number;
+  task: null | {
+    id: string;
+    state: TaskView["state"];
+    createdAt: number;
+    finishedAt?: number;
+    headline: string | null;
+    tiles: { id: string; key: string; state: JobState; png: string | null }[];
+  };
 }
 
 export interface DeviceView {
@@ -177,7 +191,7 @@ export interface Snapshot {
 }
 
 export type WorkerToServer =
-  | { t: "hello"; v: number; deviceId: string; owner: string; caps: Capabilities; status: DeviceStatus }
+  | { t: "hello"; v: number; deviceId: string; owner: string; caps: Capabilities; status: DeviceStatus; kernelCache?: boolean }
   | { t: "status"; status: DeviceStatus }
   | { t: "progress"; leaseId: string; note: string }
   | { t: "result"; leaseId: string; ok: true; result: unknown; metrics: JobMetrics }

@@ -7,7 +7,7 @@ import QuartzCore
 
 enum LivingPicture {
     static let flagKey = "nightshift.livingPicture"
-    static let enabledByDefault = false
+    static let enabledByDefault = true
     static let framesPerSecond = 12.0
     static let speed = 1.0
     static let stillness: TimeInterval = 1.2
@@ -19,7 +19,8 @@ enum LivingPicture {
     static let contentionPause: TimeInterval = 2.0
 
     static var enabled: Bool {
-        (UserDefaults.standard.object(forKey: flagKey) as? Bool) ?? enabledByDefault
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: flagKey) == nil ? enabledByDefault : defaults.bool(forKey: flagKey)
     }
 }
 
@@ -213,7 +214,7 @@ final class LivingPictureLoop: @unchecked Sendable {
             run(spec: spec, present: present, fail: fail)
         }
         thread.name = "living-picture"
-        thread.qualityOfService = .utility
+        thread.qualityOfService = .userInitiated
         thread.start()
     }
 
@@ -233,6 +234,7 @@ final class LivingPictureLoop: @unchecked Sendable {
         var baseline = Double.infinity
         var contended = 0
         var resumeAt: UInt64 = 0
+        var scheduled: UInt64 = 0
         while !isCancelled {
             let now = DispatchTime.now().uptimeNanoseconds
             if now < resumeAt {
@@ -276,15 +278,18 @@ final class LivingPictureLoop: @unchecked Sendable {
             if frame == 0 {
                 while isHeld && !isCancelled { Thread.sleep(forTimeInterval: 0.02) }
                 lastTick = DispatchTime.now().uptimeNanoseconds
+                scheduled = lastTick ?? 0
             }
             frame += 1
             if contended >= 2 {
                 contended = 0
                 resumeAt = DispatchTime.now().uptimeNanoseconds + UInt64(LivingPicture.contentionPause * 1e9)
+                scheduled = resumeAt
                 continue
             }
-            let spent = Double(DispatchTime.now().uptimeNanoseconds - now) / 1e9
-            if spent < interval { Thread.sleep(forTimeInterval: interval - spent) }
+            let after = DispatchTime.now().uptimeNanoseconds
+            scheduled = max(scheduled + UInt64(interval * 1e9), after)
+            if scheduled > after { Thread.sleep(forTimeInterval: Double(scheduled - after) / 1e9) }
         }
     }
 }
@@ -342,8 +347,8 @@ final class LivingPictureNSView: NSView {
             return
         }
         let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.abandon("app went to the background") }
+        observers.append(center.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.abandon("app was hidden") }
         })
         observers.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self, weak window] _ in
             MainActor.assumeIsolated {
@@ -384,8 +389,8 @@ final class LivingPictureNSView: NSView {
 
     private func begin() {
         guard fetch == nil, !stopped else { return }
-        if let window, !NSApp.isActive || !window.occlusionState.contains(.visible) {
-            abandon("window is not in front")
+        if let window, NSApp.isHidden || window.isMiniaturized || !window.occlusionState.contains(.visible) {
+            abandon("window is not visible")
             return
         }
         appearedAt = Date()
@@ -435,6 +440,7 @@ final class LivingPictureNSView: NSView {
         CATransaction.commit()
         guard first, !shown else { return }
         shown = true
+        print("living picture playing \(image.width)x\(image.height) for task \(taskId)")
         let wait = max(0, LivingPicture.stillness - Date().timeIntervalSince(appearedAt))
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             MainActor.assumeIsolated { self?.fade(to: 1, over: LivingPicture.fadeIn) }

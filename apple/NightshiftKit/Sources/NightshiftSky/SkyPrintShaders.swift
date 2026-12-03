@@ -106,7 +106,9 @@ vertex PrintFullOut printFullVertex(uint vid [[vertex_id]]) {
 
 inline float printCalm(float2 px, constant PrintUniforms &u) {
     float2 res = u.viewport.xy;
-    float feather = u.drift.y * 0.07;
+    float ref = u.drift.y;
+    float margin = ref * 0.2;
+    float wobble = (printFbm(px / ref * 5.0 + float2(3.1, 8.7)) - 0.5) * ref * 0.11;
     float calm = 0.0;
     int count = int(u.finish.w + 0.5);
     for (int i = 0; i < count; i++) {
@@ -115,7 +117,9 @@ inline float printCalm(float2 px, constant PrintUniforms &u) {
         float2 low = r.xy * res;
         float2 high = r.zw * res;
         float2 d = max(max(low - px, px - high), float2(0.0));
-        calm = max(calm, level * (1.0 - smoothstep(0.0, feather, length(d))));
+        float reach = saturate((length(d) + wobble) / margin);
+        float fall = 1.0 - reach;
+        calm = max(calm, level * fall * fall * (3.0 - 2.0 * fall));
     }
     return calm;
 }
@@ -154,11 +158,11 @@ fragment float4 printBackFragment(PrintFullOut in [[stage_in]], constant PrintUn
         float2 jitter = float2(printHash2(gi + int2(91, 17)), printHash2(gi + int2(-37, 113)));
         float2 star = (g + 0.17 + 0.66 * jitter) * grid;
         float2 dq = q - star;
-        float keep = 0.42 * (1.0 - 0.8 * calm);
+        float keep = 0.42;
         if (present < keep && dot(dq, dq) < 0.34 && alt > 0.02) {
             float b = printHash2(gi + int2(211, -59));
             float level = b > 0.985 ? 1.0 : (b > 0.93 ? 0.82 : (b > 0.62 ? 0.68 : 0.55));
-            level = mix(level, min(level, 0.68), calm);
+            level = mix(level, min(level, 0.82), calm);
             tone = max(tone, level);
         }
 
@@ -198,7 +202,7 @@ fragment float4 printBackFragment(PrintFullOut in [[stage_in]], constant PrintUn
         tone = base + (streak - 0.56) * amp - 0.07 * under;
         tone = mix(tone, min(tone, 0.42 + 0.15 * streak), smoothstep(0.38, 0.72, v));
         tone *= 0.9 + 0.1 * energy;
-        tone = min(tone, mix(1.0, 0.4, calm));
+        tone = min(tone, mix(1.0, 0.72, calm));
         tone = clamp(tone, 0.3, 1.0);
         mask = 0.0;
     }
@@ -310,7 +314,7 @@ fragment float4 printResolveFragment(PrintFullOut in [[stage_in]], constant Prin
 
     float tone = k.r;
     float aurora = k.g * k.b;
-    aurora = mix(aurora, min(aurora, 0.13), k.a);
+    aurora = mix(aurora, 0.24 * (1.0 - exp(-aurora / 0.24)), k.a);
     float3 color;
     if (l.a > n1) {
         color = l.rgb;

@@ -18,6 +18,8 @@ uniform float uFlare;
 uniform float uWarm;
 uniform float uShade;
 uniform vec3 uStar;
+uniform vec3 uCalm;
+uniform float uCalmRight;
 uniform highp sampler2D uNoise;
 
 out vec4 outColor;
@@ -121,6 +123,8 @@ void main() {
     a += ribbon(p, vec2(aspect * 0.42, 0.6), normalize(vec2(1.0, -0.3)), 1.0, g1, T);
     a += ribbon(p, vec2(aspect * 0.6, 0.9), normalize(vec2(1.0, -0.15)), 2.0, g2, T);
     a *= smoothstep(horizon + 0.01, horizon + 0.12, p.y);
+    a *= 1.0 - uCalm.z * (1.0 - smoothstep(uCalm.x + 0.005, uCalm.x + 0.075, p.y)) * (1.0 - smoothstep(uCalmRight, uCalmRight + 0.1, p.x));
+    a *= 1.0 - uCalm.z * smoothstep(uCalm.y - 0.035, uCalm.y + 0.01, p.y);
     int auroraLevel = level(a * 2.5 - 0.3, t1);
     if (auroraLevel >= 1 && !(isStar && auroraLevel == 1)) color = AURORA_RAMP[auroraLevel];
 
@@ -158,9 +162,12 @@ export interface SkyLayout {
   starY: number;
   horizonFromBottom: number;
   shade: number;
+  typeTop: number;
+  typeRight: number;
+  headerBottom: number;
 }
 
-const uniformNames = ["uCells", "uTime", "uHorizon", "uEnergy", "uFlare", "uWarm", "uShade", "uStar", "uNoise"] as const;
+const uniformNames = ["uCells", "uTime", "uHorizon", "uEnergy", "uFlare", "uWarm", "uShade", "uStar", "uCalm", "uCalmRight", "uNoise"] as const;
 type UniformName = (typeof uniformNames)[number];
 
 export class Sky {
@@ -180,6 +187,8 @@ export class Sky {
   private rows = 0;
   private horizon = -1;
   private shade = 0;
+  private typeTop = -1;
+  private headBottom = -1;
   paused = false;
 
   constructor(
@@ -220,16 +229,18 @@ export class Sky {
     this.lastTickAt = now;
     this.flare *= Math.exp(-elapsed / 1.1);
     this.warm *= Math.exp(-elapsed / 0.45);
-    const energyTarget = this.dim || this.starTarget === 0 ? 0.2 : 0.58 + 0.34 * Math.max(this.busyTarget, Math.min(1, this.flare));
+    const energyTarget = this.starTarget === 0 ? 0 : this.dim ? 0.2 : 0.58 + 0.34 * Math.max(this.busyTarget, Math.min(1, this.flare));
     this.energy += (energyTarget - this.energy) * (1 - Math.exp(-elapsed / (this.starTarget === 0 ? 0.35 : 1.6)));
     this.starVisible += (this.starTarget * (this.dim ? 0.4 : 1) - this.starVisible) * (1 - Math.exp(-elapsed / 0.4));
     const view = this.layout();
     const settle = 1 - Math.exp(-elapsed / 0.45);
     this.horizon = this.horizon < 0 ? view.horizonFromBottom : this.horizon + (view.horizonFromBottom - this.horizon) * settle;
     this.shade += (view.shade - this.shade) * settle;
+    this.headBottom = this.headBottom < 0 ? view.headerBottom : this.headBottom + (view.headerBottom - this.headBottom) * settle;
+    this.typeTop = this.typeTop < 0 ? view.typeTop : this.typeTop + (view.typeTop - this.typeTop) * settle;
     const gl = this.gl;
     if (!gl || this.paused) return;
-    const moving = Math.abs(view.horizonFromBottom - this.horizon) > 0.002;
+    const moving = Math.abs(view.horizonFromBottom - this.horizon) > 0.002 || Math.abs(view.typeTop - this.typeTop) > 2 || Math.abs(view.headerBottom - this.headBottom) > 2;
     const lively = this.flare > 0.05 || this.warm > 0.05 || moving;
     const interval = this.busyTarget > 0 && !lively ? 1000 / 8 : 1000 / 20;
     if (now - this.lastFrameAt < interval - 4) return;
@@ -245,6 +256,9 @@ export class Sky {
     gl.uniform1f(set("uFlare"), this.flare);
     gl.uniform1f(set("uWarm"), this.warm > 0.03 ? this.warm : 0);
     gl.uniform3f(set("uStar"), view.starX / dotCssPx / this.rows, (this.rows - view.starY / dotCssPx) / this.rows, this.starVisible);
+    const tall = Math.max(1, this.rows * dotCssPx);
+    gl.uniform3f(set("uCalm"), 1 - this.typeTop / tall, 1 - this.headBottom / tall, 0.92);
+    gl.uniform1f(set("uCalmRight"), view.typeRight / tall);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 

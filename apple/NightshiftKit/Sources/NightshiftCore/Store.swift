@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 public struct ActiveJob: Hashable, Sendable {
     public var leaseId: String
@@ -45,6 +48,7 @@ public struct WorkerState: Sendable {
     public var lastSettlement: Settlement?
     public var log: [WorkerLogLine] = []
     public var preparing: String?
+    public var observedTokPerSec: Double?
 
     public init() {}
 }
@@ -62,6 +66,7 @@ enum StoreKeys {
     static let handle = "nightshift.handle"
     static let lendWhileActive = "nightshift.lendWhileActive"
     static let onlyWhenCharging = "nightshift.onlyWhenCharging"
+    static let remeasureSpeeds = "nightshift.remeasureSpeeds"
     static let lending = "nightshift.lending"
     static let deviceId = "nightshift.deviceId"
 }
@@ -101,6 +106,13 @@ public final class NightshiftStore {
         }
     }
 
+    public var remeasureSpeeds: Bool {
+        didSet {
+            guard remeasureSpeeds != oldValue else { return }
+            defaults.set(remeasureSpeeds, forKey: StoreKeys.remeasureSpeeds)
+        }
+    }
+
     public private(set) var lending = false
     public private(set) var snapshot: Snapshot?
     public private(set) var dashConnected = false
@@ -110,6 +122,7 @@ public final class NightshiftStore {
     public static let eventLimit = 100
     public static let logLimit = 50
     public static let reconnectGrace: Duration = .seconds(4)
+    public static let staleAfterBackground: TimeInterval = 2
 
     @ObservationIgnored public var onWorkerEvent: ((WorkerEvent) -> Void)?
     @ObservationIgnored public var onDashUpdate: ((DashUpdate) -> Void)?
@@ -131,6 +144,8 @@ public final class NightshiftStore {
     @ObservationIgnored private var everConnected = false
     @ObservationIgnored private var workerGrace: Task<Void, Never>?
     @ObservationIgnored private var dashGrace: Task<Void, Never>?
+    @ObservationIgnored private var lifecycle: [NSObjectProtocol] = []
+    @ObservationIgnored private var leftForegroundAt: Date?
 
     public convenience init(defaultServerURL: URL, modules: @escaping @Sendable () async -> [WorkerModule]) {
         self.init(defaultServerURL: defaultServerURL, defaults: .standard, modules: modules)
@@ -147,6 +162,7 @@ public final class NightshiftStore {
         self.ownerName = defaults.string(forKey: StoreKeys.ownerName) ?? handle
         self.lendWhileActive = defaults.object(forKey: StoreKeys.lendWhileActive) as? Bool ?? true
         self.onlyWhenCharging = defaults.object(forKey: StoreKeys.onlyWhenCharging) as? Bool ?? false
+        self.remeasureSpeeds = ProcessInfo.processInfo.environment["NIGHTSHIFT_REMEASURE"] == "1" || defaults.bool(forKey: StoreKeys.remeasureSpeeds)
         self.lending = defaults.object(forKey: StoreKeys.lending) as? Bool ?? true
         let deviceId = defaults.string(forKey: StoreKeys.deviceId) ?? UUID().uuidString.lowercased()
         defaults.set(deviceId, forKey: StoreKeys.deviceId)
@@ -168,8 +184,57 @@ public final class NightshiftStore {
         started = true
         sampleConditions()
         startMonitor()
+        watchLifecycle()
         connectDash()
         if lending { beginLending() }
+    }
+
+    private func watchLifecycle() {
+        #if os(iOS)
+        guard lifecycle.isEmpty else { return }
+        let center = NotificationCenter.default
+        lifecycle.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.leftForeground() }
+        })
+        lifecycle.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.returnedToForeground() }
+        })
+        lifecycle.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.becameActive() }
+        })
+        #endif
+    }
+
+    private func leftForeground() {
+        leftForegroundAt = Date()
+        guard let client else { return }
+        Task { [weak self] in
+            guard self?.leftForegroundAt != nil else { return }
+            await client.pause()
+        }
+    }
+
+    private func healPause() {
+        #if os(iOS)
+        guard leftForegroundAt == nil, UIApplication.shared.applicationState == .active, let client else { return }
+        Task { await client.resume() }
+        #endif
+    }
+
+    private func becameActive() {
+        if let client { Task { await client.resume() } }
+    }
+
+    private func returnedToForeground() {
+        let awayFor = leftForegroundAt.map { Date().timeIntervalSince($0) } ?? 0
+        leftForegroundAt = nil
+        guard started else { return }
+        guard awayFor > Self.staleAfterBackground else {
+            if let client { Task { await client.resume() } }
+            return
+        }
+        if let client { Task { await client.reconnectNow() } }
+        if let dash { Task { await dash.reconnectNow() } }
     }
 
     public func stop() {
@@ -244,6 +309,7 @@ public final class NightshiftStore {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self else { return }
                 self.sampleConditions()
+                self.healPause()
             }
         }
     }
@@ -307,10 +373,10 @@ public final class NightshiftStore {
             conditions: conditions,
             lendWhileActive: lendWhileActive,
             onlyWhenCharging: onlyWhenCharging,
-            refresh: CapsRefresh(
+            refresh: remeasureSpeeds ? CapsRefresh(
                 gpu: modules.lazy.compactMap(\.measureGpu).first,
                 llm: modules.lazy.compactMap(\.measureLlm).first
-            )
+            ) : CapsRefresh()
         )
         self.client = client
         clientEvents = Task { [weak self] in
@@ -368,6 +434,12 @@ public final class NightshiftStore {
         case .finished(let leaseId, let title, let ok, let error, _):
             if worker.currentJob?.leaseId == leaseId { worker.currentJob = nil }
             if !ok { log("failed · \(title) · \(error ?? "error")") }
+            if ok, let client {
+                Task { [weak self] in
+                    guard let best = await client.bestObservedTokPerSec, let self, best != self.worker.observedTokPerSec else { return }
+                    self.worker.observedTokPerSec = best
+                }
+            }
         case .cancelled(let leaseId, let title, let reason):
             if worker.currentJob?.leaseId == leaseId { worker.currentJob = nil }
             log("cancelled · \(title) · \(reason)")

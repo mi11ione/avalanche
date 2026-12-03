@@ -11,6 +11,7 @@ struct NightshiftApp: App {
         let compactSelf = false
         #endif
         let model = AppModel(fixture: FixtureWorld.load(compactSelf: compactSelf))
+        model.pictures.immediateTakeover = compactSelf
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--fixture-join") { model.showJoin = true }
@@ -18,6 +19,7 @@ struct NightshiftApp: App {
         if arguments.contains("--fixture-packs") { model.showPacks = true }
         if arguments.contains("--fixture-recall") { model.askDraft = AppModel.stagePrompt }
         #endif
+        Stipple.warm()
         _model = State(initialValue: model)
         FrameLog.startIfRequested(model: model)
     }

@@ -19,6 +19,7 @@ import type {
   Micros,
   Orchestrator,
   OrchestratorDeps,
+  PoolSlim,
   ReadPayload,
   Requirements,
   ResearchPayload,
@@ -39,6 +40,7 @@ import { frontierEquivMicros, priceCloudJob, priceGpuAttempts, priceJob, splitPr
 import type { CloudJobContext, CloudRunner } from "./verda/types";
 import { encodePng, tileDims, unpackGpuResult } from "./tiles";
 import { taskPicture } from "./picture";
+import { taskWork } from "./work";
 import { gpuAgree, gpuShapeError, verifyFinding } from "./verify";
 
 export const REQUESTER_ACCOUNT = "requester:demo";
@@ -53,6 +55,11 @@ export interface Timing {
   noDeviceFailMs: number;
   snapshotMs: number;
   stepTimeoutMs: number;
+  stepFloorMs: number;
+  roundMs: number;
+  roundResearchMs: number;
+  taskMs: number;
+  exhaustedFailMs: number;
   leaseMs: Record<JobKind, number>;
 }
 
@@ -64,6 +71,11 @@ export const DEFAULT_TIMING: Timing = {
   noDeviceFailMs: 20_000,
   snapshotMs: 200,
   stepTimeoutMs: 240_000,
+  stepFloorMs: 20_000,
+  roundMs: 45_000,
+  roundResearchMs: 120_000,
+  taskMs: 150_000,
+  exhaustedFailMs: 5_000,
   leaseMs: { gpu: 45_000, read: 90_000, research: 150_000 },
 };
 
@@ -103,6 +115,11 @@ export const GPU_BACKUP_MEDIAN_FACTOR = 4;
 export const MAX_RUNNING_GPU_ATTEMPTS = 3;
 export const FINISHED_ELSEWHERE = "finished elsewhere first";
 const TAIL_DEFER_MAX_MS = 1_500;
+export const DUPLICATE_SUBMIT_MS = 10_000;
+const DASH_BACKLOG_BYTES = 512 * 1024;
+export const SNAPSHOT_SUMMARIES = 5;
+export const SNAPSHOT_LEDGER = 20;
+export const DASH_REMOTE_MIN_MS = 1_000;
 
 interface Attempt {
   leaseId: string;
@@ -180,9 +197,11 @@ interface Device {
   ws?: ServerWebSocket<SocketData>;
   lastSeen: number;
   cloud?: { runner: CloudRunner; leases: Map<string, AbortController> };
+  kernelCache?: boolean;
+  kernelsSent?: Set<string>;
 }
 
-type SocketData = { role: "worker"; deviceId?: string } | { role: "dash" };
+type SocketData = { role: "worker"; deviceId?: string; deflate?: boolean } | { role: "dash"; remote?: boolean; lastSentAt?: number };
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -198,6 +217,30 @@ function withCors(res: Response): Response {
 
 function json(body: unknown, status = 200): Response {
   return withCors(Response.json(body, { status }));
+}
+
+const COMPRESSIBLE = /json|text|html|javascript|css|svg|xml/;
+
+async function compressResponse(req: Request, res: Response): Promise<Response> {
+  if (req.method === "HEAD" || res.status === 204 || res.headers.has("content-encoding")) return res;
+  if (!/\bgzip\b/.test(req.headers.get("accept-encoding") ?? "")) return res;
+  if (!COMPRESSIBLE.test(res.headers.get("content-type") ?? "")) return res;
+  const body = new Uint8Array(await res.arrayBuffer());
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  if (body.length < 1_024) return new Response(body, { status: res.status, headers });
+  headers.set("Content-Encoding", "gzip");
+  headers.append("Vary", "Accept-Encoding");
+  return new Response(Bun.gzipSync(body), { status: res.status, headers });
+}
+
+export function headlineOf(answer: string | undefined): string | null {
+  if (!answer) return null;
+  const first = answer
+    .split("\n")
+    .map((line) => line.replace(/^[#>*\-\s]+/, "").replace(/\*\*|__|`/g, "").trim())
+    .find((line) => line.length > 0);
+  return first ? first.slice(0, 160) : null;
 }
 
 let idCounter = 0;
@@ -353,7 +396,7 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
 
   function noteTask(taskId: string, text: string) {
     const task = tasks.get(taskId);
-    if (!task) return;
+    if (!task || task.state === "done" || task.state === "failed") return;
     task.notes.push({ t: Date.now(), text });
     log(`task ${taskId} note: ${text.length > 140 ? `${text.slice(0, 137)}...` : text}`);
     emit({ type: "task.note", taskId, text });
@@ -386,14 +429,33 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
     snapshotTimer = setTimeout(flushSnapshot, wait);
   }
 
+  const behind = new Set<ServerWebSocket<SocketData>>();
+
   function flushSnapshot() {
     snapshotTimer = null;
-    if (!dirty) return;
+    if (!dirty && behind.size === 0) return;
+    const everyone = dirty;
     dirty = false;
-    lastSnapshotAt = Date.now();
+    const now = Date.now();
+    lastSnapshotAt = now;
+    for (const ws of behind) if (!dashes.has(ws)) behind.delete(ws);
     if (dashes.size === 0) return;
     const msg = JSON.stringify({ t: "snapshot", state: snapshot() } satisfies ServerToDash);
-    for (const ws of dashes) ws.send(msg);
+    let nextRemoteIn = Infinity;
+    for (const ws of everyone ? [...dashes] : [...behind]) {
+      const data = ws.data as { remote?: boolean; lastSentAt?: number };
+      const wait = data.remote ? (data.lastSentAt ?? 0) + DASH_REMOTE_MIN_MS - now : 0;
+      if (wait > 0) {
+        behind.add(ws);
+        nextRemoteIn = Math.min(nextRemoteIn, wait);
+      } else if (ws.getBufferedAmount() > DASH_BACKLOG_BYTES) behind.add(ws);
+      else {
+        behind.delete(ws);
+        data.lastSentAt = now;
+        ws.send(msg);
+      }
+    }
+    if (behind.size > 0 && !snapshotTimer) snapshotTimer = setTimeout(flushSnapshot, Math.max(timing.snapshotMs, Math.min(nextRemoteIn, DASH_REMOTE_MIN_MS)));
   }
 
   function emit(event: DashEvent) {
@@ -480,11 +542,40 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
     return v;
   }
 
+  function taskSummary(v: TaskView): TaskView {
+    const devicesUsed = new Set(v.jobs.flatMap((j) => j.attempts.filter((a) => a.state === "accepted").map((a) => a.deviceId)));
+    const out: TaskView = {
+      id: v.id,
+      prompt: v.prompt,
+      state: v.state,
+      notes: [],
+      jobs: [],
+      cost: v.cost,
+      createdAt: v.createdAt,
+      summary: v.summary ?? { jobs: v.jobs.length, accepted: v.jobs.filter((j) => j.state === "accepted").length, devices: devicesUsed.size },
+    };
+    if (v.answer !== undefined) out.answer = headlineOf(v.answer) ?? "";
+    if (v.error !== undefined) out.error = v.error.slice(0, 200);
+    if (v.finishedAt !== undefined) out.finishedAt = v.finishedAt;
+    return out;
+  }
+
+  function recentTaskEntries(): { createdAt: number; running: boolean; view: () => TaskView }[] {
+    const live = [...tasks.values()].map((t) => ({ createdAt: t.createdAt, running: t.state !== "done" && t.state !== "failed", view: () => taskView(t) }));
+    const older = historicTasks.filter((t) => !tasks.has(t.id)).map((t) => ({ createdAt: t.createdAt, running: false, view: () => t as TaskView }));
+    return [...live, ...older].sort((a, b) => b.createdAt - a.createdAt);
+  }
+
   function snapshot(): Snapshot {
-    const live = [...tasks.values()].sort((a, b) => b.createdAt - a.createdAt).map((t) => taskView(t));
-    const liveIds = new Set(live.map((t) => t.id));
-    const older = historicTasks.filter((t) => !liveIds.has(t.id));
-    const allTasks = [...live, ...older].slice(0, 20);
+    const allTasks: TaskView[] = [];
+    let summaries = 0;
+    recentTaskEntries().forEach((entry, i) => {
+      if (i === 0 || entry.running) allTasks.push(entry.view());
+      else if (summaries < SNAPSHOT_SUMMARIES) {
+        summaries++;
+        allTasks.push(taskSummary(entry.view()));
+      }
+    });
     const totals = store.ledgerTotals();
     let jobsAccepted = 0;
     let jobsRejected = 0;
@@ -498,9 +589,21 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
       devices: [...devices.values()].sort((a, b) => Number(b.online) - Number(a.online) || a.joinedAt - b.joinedAt).map(deviceView),
       tasks: allTasks,
       wallet: { account: REQUESTER_ACCOUNT, balanceMicros: ledger.balance(REQUESTER_ACCOUNT) },
-      ledger: store.ledgerRecent(100),
+      ledger: store.ledgerRecent(SNAPSHOT_LEDGER),
       totals: { paidToProvidersMicros: totals.providerMicros, platformMicros: totals.platformMicros, jobsAccepted, jobsRejected },
     };
+  }
+
+  function poolSlim(): PoolSlim {
+    const newest = recentTaskEntries()[0];
+    if (!newest) return { now: Date.now(), task: null };
+    const v = newest.view();
+    const tiles = v.jobs
+      .filter((j) => j.key.startsWith("img:"))
+      .map((j) => ({ id: j.id, key: j.key, state: j.state, png: (j.result as { png?: string } | undefined)?.png ?? null }));
+    const task: NonNullable<PoolSlim["task"]> = { id: v.id, state: v.state, createdAt: v.createdAt, headline: v.state === "done" ? headlineOf(v.answer) : null, tiles };
+    if (v.finishedAt !== undefined) task.finishedAt = v.finishedAt;
+    return { now: Date.now(), task };
   }
 
   function send(d: Device, msg: ServerToWorker): boolean {
@@ -1101,6 +1204,27 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
     }
   }
 
+  const kernelSources = new Map<string, { wgsl: string; msl?: string }>();
+
+  function kernelHash(wgsl: string): string {
+    return new Bun.CryptoHasher("sha256").update(wgsl).digest("hex").slice(0, 32);
+  }
+
+  function gpuPayloadFor(d: Device, p: GpuPayload): GpuPayload {
+    const native = d.caps.kind === "mac" || d.caps.kind === "iphone" || d.caps.kind === "ipad";
+    const out: GpuPayload = { ...p };
+    if (native) out.wgsl = "";
+    else delete out.msl;
+    if (d.kernelCache && p.kernel) {
+      d.kernelsSent ??= new Set();
+      if (d.kernelsSent.has(p.kernel)) {
+        out.wgsl = "";
+        delete out.msl;
+      } else d.kernelsSent.add(p.kernel);
+    }
+    return out;
+  }
+
   function assign(job: Job, d: Device, backup?: string) {
     const now = Date.now();
     const attempt: Attempt = {
@@ -1127,7 +1251,8 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
       if (job.body.kind === "gpu" && tileDims(job.body.payload)) task.tilesPerDevice.set(d.id, (task.tilesPerDevice.get(d.id) ?? 0) + 1);
     }
     refreshJobState(job);
-    const msg = { t: "assign", leaseId: attempt.leaseId, jobId: job.id, title: job.title, deadlineMs: attempt.deadline, ...job.body } as ServerToWorker;
+    const body = job.body.kind === "gpu" ? { kind: "gpu" as const, payload: gpuPayloadFor(d, job.body.payload) } : job.body;
+    const msg = { t: "assign", leaseId: attempt.leaseId, jobId: job.id, title: job.title, deadlineMs: attempt.deadline, ...body } as ServerToWorker;
     log(`job ${job.id} "${job.title}" -> ${d.id} (${d.caps.kind} ${d.caps.name}) lease ${attempt.leaseId}${backup ? ` (${backup})` : ""}`);
     emit(backup ? { type: "job.assigned", jobId: job.id, deviceId: d.id, reason: backup } : { type: "job.assigned", jobId: job.id, deviceId: d.id });
     if (d.cloud) runOnCloud(d, job, attempt);
@@ -1249,7 +1374,11 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
         .map(async (job) => {
           const payload = job.body.payload as GpuPayload;
           const checked = await checkKernel(payload.wgsl);
-          if (checked.ok) payload.msl = checked.msl;
+          if (checked.ok) {
+            payload.msl = checked.msl;
+            payload.kernel = kernelHash(payload.wgsl);
+            kernelSources.set(payload.kernel, { wgsl: payload.wgsl, msl: checked.msl });
+          }
           else {
             jobs.set(job.id, job);
             failJob(job, `kernel rejected: ${checked.error}`);
@@ -1268,14 +1397,42 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
 
   function waitForRound(task: Task): Promise<void> {
     return new Promise((resolveRound) => {
-      const open = task.jobs.some((j) => j.round === task.round && j.state !== "accepted" && j.state !== "failed");
-      if (!open) return resolveRound();
-      task.roundWaiter = resolveRound;
+      const round = task.round;
+      const isOpen = (j: Job) => j.round === round && j.state !== "accepted" && j.state !== "failed";
+      if (!task.jobs.some(isOpen)) return resolveRound();
+      const allowed = task.jobs.some((j) => j.round === round && j.body.kind === "research") ? timing.roundResearchMs : timing.roundMs;
+      const budget = Math.max(1_000, Math.min(allowed, task.createdAt + timing.taskMs - Date.now()));
+      const roundTimer = setTimeout(() => {
+        try {
+          const seconds = Math.round(budget / 1000);
+          for (const j of task.jobs.filter(isOpen)) {
+            const submitted = j.attempts.filter((a) => a.state === "submitted");
+            if (j.body.kind !== "gpu" || submitted.length !== 1) continue;
+            const only = submitted[0]!;
+            acceptJob(j, [only], "redundancy", `accepted on reputation (${only.deviceId}, ${devices.get(only.deviceId)?.reputation.toFixed(2) ?? "?"}): no second result within ${seconds} s`, only.result);
+          }
+          const late = task.jobs.filter(isOpen);
+          if (!late.length) return;
+          noteTask(task.id, `${late.length} job${late.length === 1 ? "" : "s"} did not finish within ${seconds} s: answering without ${late.length === 1 ? "it" : "them"}`);
+          for (const j of late) failJob(j, `not finished within ${seconds}s: the round moved on without it`);
+        } catch (e) {
+          log(`round timer of task ${task.id} failed: ${String((e as Error)?.stack ?? e)}`);
+        }
+      }, budget);
+      task.roundWaiter = () => {
+        clearTimeout(roundTimer);
+        resolveRound();
+      };
       dropOptionalSoon(task);
     });
   }
 
   async function runTask(task: Task) {
+    const deadline = task.createdAt + timing.taskMs;
+    const overtime = () => {
+      const checked = task.jobs.filter((j) => j.state === "accepted").length;
+      return new Error(`no answer within ${Math.round((Date.now() - task.createdAt) / 1000)} s: ${checked} of ${task.jobs.length} jobs had been checked when the task was stopped`);
+    };
     try {
       for (let round = 0; round <= MAX_ROUNDS; round++) {
         task.round = round;
@@ -1285,6 +1442,7 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
         log(`task ${task.id} step round ${round}`);
         const stepStarted = Date.now();
         let stepTimer: ReturnType<typeof setTimeout> | undefined;
+        const stepBudget = Math.min(timing.stepTimeoutMs, Math.max(timing.stepFloorMs, deadline - Date.now()));
         const out = await Promise.race([
           Promise.resolve().then(() =>
             orchestrator.step({
@@ -1296,7 +1454,7 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
             }),
           ),
           new Promise<never>((_, reject) => {
-            stepTimer = setTimeout(() => reject(new Error(`orchestrator step ${round} timed out after ${timing.stepTimeoutMs / 1000}s`)), timing.stepTimeoutMs);
+            stepTimer = setTimeout(() => reject(stepBudget < timing.stepTimeoutMs ? overtime() : new Error(`orchestrator step ${round} timed out after ${timing.stepTimeoutMs / 1000}s`)), stepBudget);
           }),
         ]).finally(() => clearTimeout(stepTimer));
         if (!out || typeof out !== "object") throw new Error("orchestrator returned nothing");
@@ -1311,6 +1469,7 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
           return;
         }
         if (round >= MAX_ROUNDS) throw new Error(`orchestrator still planning after ${MAX_ROUNDS} rounds`);
+        if (Date.now() >= deadline) throw overtime();
         const specs = Array.isArray(out.jobs) ? out.jobs : [];
         log(`task ${task.id} round ${round}: ${specs.length} job(s)`);
         task.state = "running";
@@ -1349,7 +1508,7 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
   }
 
   function onWorkerMessage(ws: ServerWebSocket<SocketData>, msg: WorkerToServer) {
-    const data = ws.data as { role: "worker"; deviceId?: string };
+    const data = ws.data as { role: "worker"; deviceId?: string; deflate?: boolean };
     if (msg.t === "hello") {
       if (!msg.deviceId || !msg.caps) {
         ws.close(1008, "hello needs deviceId and caps");
@@ -1400,13 +1559,15 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
       d.online = true;
       d.owner = msg.owner ?? d.owner;
       d.caps = msg.caps;
+      d.kernelCache = msg.kernelCache === true;
+      d.kernelsSent = new Set();
       d.status = { state: msg.status?.state ?? "idle", charging: msg.status?.charging ?? null, battery: msg.status?.battery ?? null };
       d.lastSeen = Date.now();
       persistDevice(d);
       send(d, { t: "welcome", deviceId: d.id, earnedMicros: d.earnedMicros });
       const llm = d.caps.llm ? ` llm=${d.caps.llm.model}/${d.caps.llm.tier}@${d.caps.llm.tokPerSec}tok/s` : "";
       const gpu = d.caps.gpu ? ` gpu=${d.caps.gpu.name}/${d.caps.gpu.score}` : "";
-      log(`device ${d.id} joined: ${d.caps.kind} "${d.caps.name}" owner=${d.owner}${llm}${gpu} earned=${fmtUsd(d.earnedMicros)}`);
+      log(`device ${d.id} joined: ${d.caps.kind} "${d.caps.name}" owner=${d.owner}${llm}${gpu} earned=${fmtUsd(d.earnedMicros)} ws-deflate=${data.deflate ? "yes" : "no"}`);
       emit({ type: "device.joined", deviceId: d.id });
       for (const j of jobs.values()) evaluateGpu(j);
       schedule();
@@ -1486,6 +1647,7 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
     }
     attempt.metrics = metrics;
     if (!msg.ok) {
+      if (job.body.kind === "gpu" && job.body.payload.kernel && /unknown kernel/i.test(String(msg.error ?? ""))) d.kernelsSent?.delete(job.body.payload.kernel);
       loseAttempt(job, attempt, `device error: ${String(msg.error ?? "unknown").slice(0, 200)}`, false);
       return;
     }
@@ -1555,9 +1717,14 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
       if (job.state === "accepted" || job.state === "failed") continue;
       evaluateGpu(job);
       if (job.state === "queued" && activeAttempts(job).length === 0) {
-        const capable = [...devices.values()].some((d) => d.online && d.status.state !== "away" && canRun(d.caps, job.requires));
-        if (capable) job.waitingSince = now;
-        else if (now - job.waitingSince > timing.noDeviceFailMs) failJob(job, `no capable device online for ${Math.round(timing.noDeviceFailMs / 1000)}s`);
+        const capable = [...devices.values()].filter((d) => d.online && d.status.state !== "away" && canRun(d.caps, job.requires));
+        const untried = capable.some((d) => !job.attempts.some((a) => a.deviceId === d.id && (job.body.kind === "gpu" || a.state !== "lost")));
+        if (untried) job.waitingSince = now;
+        else if (capable.length === 0) {
+          if (now - job.waitingSince > timing.noDeviceFailMs) failJob(job, `no capable device online for ${Math.round(timing.noDeviceFailMs / 1000)}s`);
+        } else if (now - job.waitingSince > Math.min(timing.exhaustedFailMs, timing.noDeviceFailMs)) {
+          failJob(job, `every capable device online already tried it (${job.attempts.length} attempts)`);
+        }
       }
     }
     schedule();
@@ -1598,7 +1765,11 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
 
   let lastPing = 0;
   const tickTimer = setInterval(() => {
-    tick();
+    try {
+      tick();
+    } catch (e) {
+      log(`tick failed: ${String((e as Error)?.stack ?? e)}`);
+    }
     const now = Date.now();
     if (now - lastPing >= timing.pingMs) {
       lastPing = now;
@@ -1707,6 +1878,11 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
     const body = (await req.json().catch(() => null)) as { prompt?: unknown } | null;
     const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
     if (!prompt) return json({ error: "prompt is required" }, 400);
+    const twin = [...tasks.values()].find((t) => t.prompt === prompt && t.state !== "done" && t.state !== "failed" && Date.now() - t.createdAt < DUPLICATE_SUBMIT_MS);
+    if (twin) {
+      log(`task ${twin.id}: the same prompt was sent again within ${DUPLICATE_SUBMIT_MS / 1000}s, answering with the running task`);
+      return json({ taskId: twin.id });
+    }
     const running = [...tasks.values()].filter((t) => t.state !== "done" && t.state !== "failed").length;
     if (running >= MAX_RUNNING_TASKS) {
       log(`task refused: ${running} tasks already running`);
@@ -1810,15 +1986,35 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
     hostname: opts.hostname ?? "0.0.0.0",
     idleTimeout: 120,
     async fetch(req, srv) {
+      const res = await route(req, srv);
+      return res ? compressResponse(req, res) : res;
+    },
+    websocket: {
+      perMessageDeflate: true,
+      idleTimeout: 60,
+      maxPayloadLength: 32 * 1024 * 1024,
+      open(ws) {
+        socketOpen(ws);
+      },
+      message(ws, raw) {
+        socketMessage(ws, raw);
+      },
+      close(ws) {
+        socketClose(ws);
+      },
+    },
+  });
+
+  async function route(req: Request, srv: Server<SocketData>): Promise<Response | undefined> {
       const url = new URL(req.url);
       const path = url.pathname;
       try {
         if (path === "/ws/worker") {
-          if (srv.upgrade(req, { data: { role: "worker" } })) return undefined;
+          if (srv.upgrade(req, { data: { role: "worker", deflate: /permessage-deflate/i.test(req.headers.get("sec-websocket-extensions") ?? "") } })) return undefined;
           return json({ error: "expected websocket" }, 426);
         }
         if (path === "/ws/dash") {
-          if (srv.upgrade(req, { data: { role: "dash" } })) return undefined;
+          if (srv.upgrade(req, { data: { role: "dash", remote: !isLocalRequest(req, srv), lastSentAt: 0 } })) return undefined;
           return json({ error: "expected websocket" }, 426);
         }
         if (req.method === "OPTIONS") return withCors(new Response(null, { status: 204 }));
@@ -1837,8 +2033,21 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
           const picture = taskPicture(tasks.get(decodeURIComponent(path.slice("/api/tasks/".length, -"/picture".length)))?.jobs ?? []);
           return picture ? json(picture) : json({ error: "task has no picture" }, 404);
         }
+        if (path.startsWith("/api/tasks/") && path.endsWith("/work") && req.method === "GET") {
+          const task = tasks.get(decodeURIComponent(path.slice("/api/tasks/".length, -"/work".length)));
+          return task ? json(taskWork(task, (id) => devices.get(id)?.caps.name)) : json({ error: "task not found" }, 404);
+        }
         if (path === "/api/tasks" && req.method === "POST") return await handleCreateTask(req, srv);
         if (path === "/api/tasks" && req.method === "GET") return json({ tasks: snapshot().tasks });
+        if (path === "/api/pool/slim" && req.method === "GET") return json(poolSlim());
+        if (path.startsWith("/api/kernels/") && req.method === "GET") {
+          const hash = decodeURIComponent(path.slice("/api/kernels/".length));
+          const source = kernelSources.get(hash);
+          if (!source) return json({ error: "unknown kernel" }, 404);
+          const form = url.searchParams.get("form");
+          const body = form === "wgsl" ? { kernel: hash, wgsl: source.wgsl } : form === "msl" ? { kernel: hash, msl: source.msl ?? "" } : { kernel: hash, ...source };
+          return withCors(new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=31536000, immutable" } }));
+        }
         if (path.startsWith("/api/tasks/") && req.method === "GET") {
           const id = decodeURIComponent(path.slice("/api/tasks/".length));
           const task = tasks.get(id);
@@ -1869,42 +2078,41 @@ export function startCoordinator(opts: CoordinatorOptions): Coordinator {
         log(`http ${req.method} ${path} error: ${String((e as Error)?.stack ?? e)}`);
         return json({ error: "internal error" }, 500);
       }
-    },
-    websocket: {
-      idleTimeout: 60,
-      maxPayloadLength: 32 * 1024 * 1024,
-      open(ws) {
-        if (ws.data.role === "dash") {
-          dashes.add(ws);
-          ws.send(JSON.stringify({ t: "snapshot", state: snapshot() } satisfies ServerToDash));
-        }
-      },
-      message(ws, raw) {
-        if (ws.data.role !== "worker") return;
-        let msg: WorkerToServer;
-        try {
-          msg = JSON.parse(typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8"));
-        } catch {
-          return;
-        }
-        if (!msg || typeof msg !== "object" || typeof (msg as { t?: unknown }).t !== "string") return;
-        try {
-          onWorkerMessage(ws, msg);
-        } catch (e) {
-          log(`worker message ${msg.t} error: ${String((e as Error)?.stack ?? e)}`);
-        }
-      },
-      close(ws) {
-        if (ws.data.role === "dash") {
-          dashes.delete(ws);
-          return;
-        }
-        const id = ws.data.deviceId;
-        const d = id ? devices.get(id) : undefined;
-        if (d && d.ws === ws) goOffline(d, "socket closed");
-      },
-    },
-  });
+  }
+
+  function socketOpen(ws: ServerWebSocket<SocketData>) {
+    if (ws.data.role === "dash") {
+      dashes.add(ws);
+      ws.data.lastSentAt = Date.now();
+      ws.send(JSON.stringify({ t: "snapshot", state: snapshot() } satisfies ServerToDash));
+    }
+  }
+
+  function socketMessage(ws: ServerWebSocket<SocketData>, raw: string | Buffer) {
+    if (ws.data.role !== "worker") return;
+    let msg: WorkerToServer;
+    try {
+      msg = JSON.parse(typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8"));
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object" || typeof (msg as { t?: unknown }).t !== "string") return;
+    try {
+      onWorkerMessage(ws, msg);
+    } catch (e) {
+      log(`worker message ${msg.t} error: ${String((e as Error)?.stack ?? e)}`);
+    }
+  }
+
+  function socketClose(ws: ServerWebSocket<SocketData>) {
+    if (ws.data.role === "dash") {
+      dashes.delete(ws);
+      return;
+    }
+    const id = ws.data.deviceId;
+    const d = id ? devices.get(id) : undefined;
+    if (d && d.ws === ws) goOffline(d, "socket closed");
+  }
 
   log(`coordinator listening on :${server.port} (public ${opts.publicUrl}, db ${opts.dbPath})`);
 

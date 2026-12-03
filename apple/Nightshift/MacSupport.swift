@@ -34,6 +34,26 @@ struct StageKeys: NSViewRepresentable {
                 guard let self else { return event }
                 return self.handle(event, model: model)
             }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(400))
+                for window in NSApp.windows where window.firstResponder is NSTextView {
+                    window.makeFirstResponder(nil)
+                }
+                askFocused.wrappedValue = false
+            }
+            if model.isFixture {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    for window in NSApp.windows where window.isVisible && window.canBecomeMain {
+                        window.title = "TEST"
+                        window.setContentSize(NSSize(width: 960, height: 600))
+                        if let screen = window.screen ?? NSScreen.main {
+                            window.setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - 980, y: screen.visibleFrame.minY + 20))
+                        }
+                        window.orderBack(nil)
+                    }
+                }
+            }
             cursorTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
                 MainActor.assumeIsolated { CursorHider.check() }
             }
@@ -61,6 +81,15 @@ struct StageKeys: NSViewRepresentable {
                 model.dismissTask()
                 return nil
             }
+            let plain = flags.subtracting([.function, .numericPad]).isEmpty
+            if event.keyCode == 121 || (event.keyCode == 124 && !editing && plain) {
+                model.advanceShow()
+                return nil
+            }
+            if event.keyCode == 116 || (event.keyCode == 123 && !editing && plain) {
+                model.reopenJoin()
+                return nil
+            }
             guard !editing, flags.subtracting([.shift, .function, .numericPad]).isEmpty else { return event }
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "j":
@@ -81,7 +110,7 @@ struct StageKeys: NSViewRepresentable {
                 model.toggleDetail()
                 return nil
             case "c":
-                guard model.stageTask == nil else { return event }
+                guard model.stageTask == nil, model.askDraft.isEmpty else { return type(event, model: model) }
                 model.showPacks.toggle()
                 return nil
             case "[":
@@ -94,8 +123,24 @@ struct StageKeys: NSViewRepresentable {
                 model.toggleLending()
                 return nil
             default:
-                return event
+                return type(event, model: model)
             }
+        }
+
+        private func type(_ event: NSEvent, model: AppModel) -> NSEvent? {
+            guard !model.showJoin, !model.showDetail, !model.stageOpen,
+                  let typed = event.characters, typed.count == 1, let scalar = typed.unicodeScalars.first,
+                  scalar.value >= 0x21, !(0xF700...0xF8FF).contains(scalar.value), scalar.value != 0x7F else { return event }
+            model.beginQuestion(typed)
+            askFocused?.wrappedValue = true
+            Task { @MainActor in
+                for wait in [60, 180] {
+                    try? await Task.sleep(for: .milliseconds(wait))
+                    guard let field = NSApp.keyWindow?.firstResponder as? NSTextView else { continue }
+                    field.setSelectedRange(NSRange(location: field.string.utf16.count, length: 0))
+                }
+            }
+            return nil
         }
     }
 }

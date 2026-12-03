@@ -435,7 +435,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let scale = HORIZON - railY;
     let along = log(scale) / 0.03;
-    let headAlong = mix(-127.2, -76.0, fract(time * 0.004 + 0.558));
+    let arrive = clamp(time / 39.0, 0.0, 1.0);
+    let coast = (1.0 - arrive) * (1.0 - arrive);
+    let headAlong = mix(-127.2, -76.0, 0.558 + 0.05215 * (1.0 - coast * (1.0 - arrive)));
+    let beamReach = 3.2 - 2.0 * (1.0 - coast);
     let tv = (yp - railY) / scale;
     let back = headAlong - along;
     let carLength = 1.9;
@@ -466,8 +469,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
     let ahead = along - headAlong;
-    if (ahead > 0.0 && ahead < 3.2 && tv < 0.05 && tv > -0.08 - 0.09 * ahead) {
-      let beam = 1.0 - ahead / 3.2;
+    if (ahead > 0.0 && ahead < beamReach && tv < 0.05 && tv > -0.08 - 0.09 * ahead) {
+      let beam = 1.0 - ahead / beamReach;
       if (level(1.1 * beam) > t) {
         c = LAMP;
       }

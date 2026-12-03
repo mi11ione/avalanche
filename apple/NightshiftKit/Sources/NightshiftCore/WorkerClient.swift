@@ -30,6 +30,7 @@ public actor WorkerClient {
     public nonisolated let events: AsyncStream<WorkerEvent>
 
     public static let silenceLimit: TimeInterval = 15
+    public static let connectLimit: TimeInterval = 7
     public static let progressInterval: Duration = .milliseconds(400)
     public static let remeasureCheck: Duration = .seconds(2)
     public static let settleAfterFirstJob: TimeInterval = 3
@@ -48,6 +49,8 @@ public actor WorkerClient {
     private var current: RunningJob?
     private var titles: [String: String] = [:]
     private var lastHeard = Date()
+    private var heardSinceConnect = false
+    private var paused = false
     private var stopped = false
     private let refresh: CapsRefresh
     private var advertised: Capabilities
@@ -91,7 +94,8 @@ public actor WorkerClient {
     }
 
     public var status: DeviceStatus {
-        conditions.status(lendWhileActive: lendWhileActive, busy: current != nil, onlyWhenCharging: onlyWhenCharging)
+        if paused { return DeviceStatus(state: .away, charging: conditions.charging, battery: conditions.battery) }
+        return conditions.status(lendWhileActive: lendWhileActive, busy: current != nil, onlyWhenCharging: onlyWhenCharging)
     }
 
     public func start() {
@@ -109,6 +113,10 @@ public actor WorkerClient {
     }
 
     public var advertisedCaps: Capabilities { advertised }
+
+    public var bestObservedTokPerSec: Double? {
+        observedTokPerSec > 0 ? (observedTokPerSec * 10).rounded() / 10 : nil
+    }
 
     private func remeasureIfDue() async {
         guard !measuring, !stopped, current == nil, socket != nil else { return }
@@ -138,10 +146,6 @@ public actor WorkerClient {
     private func advertise(_ next: Capabilities) {
         guard Self.differs(next, advertised) else { return }
         advertised = next
-        guard socket != nil, current == nil else { return }
-        let state = status
-        lastStatus = state
-        send(.hello(deviceId: deviceId, owner: owner, caps: next, status: state))
     }
 
     static func differs(_ a: Capabilities, _ b: Capabilities) -> Bool {
@@ -201,6 +205,7 @@ public actor WorkerClient {
         task.maximumMessageSize = 16 << 20
         socket = task
         lastHeard = Date()
+        heardSinceConnect = false
         task.resume()
         let state = status
         lastStatus = state
@@ -220,6 +225,7 @@ public actor WorkerClient {
             while !Task.isCancelled {
                 let message = try await task.receive()
                 lastHeard = Date()
+                heardSinceConnect = true
                 handle(message)
             }
             return "stopped"
@@ -229,8 +235,33 @@ public actor WorkerClient {
     }
 
     private func checkSilence(of task: URLSessionWebSocketTask) {
-        guard socket === task, Date().timeIntervalSince(lastHeard) > Self.silenceLimit else { return }
+        let limit = heardSinceConnect ? Self.silenceLimit : Self.connectLimit
+        guard socket === task, Date().timeIntervalSince(lastHeard) > limit else { return }
         task.cancel(with: .goingAway, reason: nil)
+        task.cancel()
+    }
+
+    public func reconnectNow() {
+        paused = false
+        guard let task = socket, !stopped else { return }
+        task.cancel(with: .goingAway, reason: nil)
+        task.cancel()
+    }
+
+    public func pause() {
+        guard !stopped, !paused else { return }
+        paused = true
+        if let job = current {
+            abandon(job)
+            continuation.yield(.cancelled(leaseId: job.assignment.leaseId, title: job.assignment.title, reason: "app left the foreground"))
+        }
+        publishStatus()
+    }
+
+    public func resume() {
+        guard !stopped, paused else { return }
+        paused = false
+        publishStatus()
     }
 
     private func send(_ message: WorkerMessage) {

@@ -19,8 +19,9 @@ export class Face {
   private readonly earned = element<HTMLDivElement>("earned");
   private readonly amount = element<HTMLSpanElement>("credits");
   private readonly doing = element<HTMLDivElement>("doing");
-  private readonly headline = element<HTMLDivElement>("headline");
+  private readonly headline = element<HTMLElement>("headline-text");
   private readonly helloName = element<HTMLElement>("hello-name");
+  private readonly tally = element<HTMLElement>("tally");
   readonly handle = element<HTMLInputElement>("handle");
 
   private shownMicros = 0;
@@ -35,6 +36,7 @@ export class Face {
   private renderedLine = "";
   private renderedTone: LineTone = "plain";
   private holdUntil = 0;
+  private pending: { text: string; ms: number; tone: LineTone } | null = null;
   private greetingEndsAt = 0;
   private headlineTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -46,13 +48,21 @@ export class Face {
     }
   }
 
+  setTally(text: string): void {
+    this.tally.textContent = text;
+    this.tally.hidden = !text;
+  }
+
   setLine(text: string): void {
     this.baseLine = text;
   }
 
   flash(text: string, ms: number, tone: LineTone = "plain"): void {
     const now = performance.now();
-    if (tone !== "proud" && now < this.holdUntil) return;
+    if (tone !== "proud" && now < this.holdUntil) {
+      this.pending = { text, ms, tone };
+      return;
+    }
     if (tone === "proud") this.holdUntil = now + proudHoldMs;
     this.flashLine = text;
     this.flashTone = tone;
@@ -98,6 +108,11 @@ export class Face {
       this.shownMicros += Math.abs(step) > Math.abs(minimum) ? step : minimum;
       if (Math.abs(this.targetMicros - this.shownMicros) * CREDITS_PER_MICRO < 0.5) this.shownMicros = this.targetMicros;
       this.paintMoney();
+    }
+    if (this.pending && now >= this.holdUntil) {
+      const next = this.pending;
+      this.pending = null;
+      this.flash(next.text, next.ms, next.tone);
     }
     const flashing = now < this.flashUntil;
     const line = flashing ? this.flashLine : this.baseLine;

@@ -26,14 +26,42 @@ public struct GPUJobExecutor: JobExecutor {
     public var kinds: Set<JobKind> { [.gpu] }
 
     public func run(_ assignment: Assignment, context: JobContext) async throws -> JobOutput {
-        guard case .gpu(let payload) = assignment.job else {
+        guard case .gpu(var payload) = assignment.job else {
             throw GPUJobError.invalidPayload("expected a gpu job, got \(assignment.job.kind.rawValue)")
+        }
+        if let kernel = payload.kernel, !kernel.isEmpty {
+            if let msl = payload.msl, !msl.isEmpty {
+                runner.remember(kernel: kernel, msl: msl)
+            } else if let msl = runner.source(forKernel: kernel) {
+                payload.msl = msl
+            } else {
+                let msl = try await Self.fetchKernel(kernel, serverURL: context.serverURL)
+                runner.remember(kernel: kernel, msl: msl)
+                payload.msl = msl
+            }
+        }
+        if let msl = payload.msl, !msl.isEmpty {
+            _ = try await runner.pipeline(for: msl)
         }
         let started = ContinuousClock.now
         let result = try await runner.run(payload, progress: context.progress)
         let elapsed = ContinuousClock.now - started
         let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
         return JobOutput(result: try JSONValue.encoding(result), metrics: JobMetrics(ms: ms))
+    }
+}
+
+extension GPUJobExecutor {
+    static func fetchKernel(_ kernel: String, serverURL: URL) async throws -> String {
+        var components = URLComponents(url: serverURL.appendingPathComponent("api/kernels/\(kernel)"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "form", value: "msl")]
+        guard let url = components?.url else { throw GPUJobError.invalidPayload("unknown kernel \(kernel)") }
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let body = try? JSONDecoder().decode([String: String].self, from: data),
+              let msl = body["msl"], !msl.isEmpty
+        else { throw GPUJobError.invalidPayload("unknown kernel \(kernel)") }
+        return msl
     }
 }
 

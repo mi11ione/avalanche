@@ -8,6 +8,7 @@ import type {
   Micros,
   Orchestrator,
   OrchestratorDeps,
+  PoolSlim,
   ServerToDash,
   StepInput,
   StepOutput,
@@ -518,6 +519,11 @@ async function main() {
 
   const dashEvents: DashEvent[] = [];
   let dashSnapshots = 0;
+  const remoteSnapshotTimes: number[] = [];
+  const remoteDash = new WebSocket(`${base.replace("http", "ws")}/ws/dash`, { headers: { "cf-connecting-ip": "203.0.113.50", "cf-ray": "e2e" } } as unknown as string[]);
+  remoteDash.onmessage = (ev) => {
+    if (String(ev.data).startsWith('{"t":"snapshot"')) remoteSnapshotTimes.push(Date.now());
+  };
   const dash = new WebSocket(`${base.replace("http", "ws")}/ws/dash`);
   dash.onmessage = (ev) => {
     const msg = JSON.parse(String(ev.data)) as ServerToDash;
@@ -530,7 +536,7 @@ async function main() {
     { id: "e2e-mac-cheat", profile: "mac", cheat: true },
     { id: "e2e-iphone-drop", profile: "iphone", drop: "close" },
     { id: "e2e-web-1", profile: "web", z64: true },
-    { id: "e2e-web-2", profile: "web", jitter: true },
+    { id: "e2e-web-2", profile: "web", jitter: true, kernelCache: true },
     { id: "e2e-web-cheat", profile: "web", cheat: true },
     { id: "e2e-web-silent", profile: "web", drop: "silent" },
     { id: "e2e-web-away", profile: "web", drop: "away" },
@@ -668,6 +674,43 @@ async function main() {
   const stepJson = JSON.stringify(stepLog.map((s) => s.jobs));
   check(!stepJson.includes('"b64"') && stepJson.includes("/api/jobs/") && stepJson.includes("/result.png"), "orchestrator step input gets the stripped concat form with png links");
   check(snapJson.includes("/result.png"), "snapshot carries png links");
+  const cacheSim = sims.find((x) => x.spec.id === "e2e-web-2")!;
+  const nativeSim = sims.find((x) => x.spec.id === "e2e-mac-honest")!;
+  const firstByKernel = new Map<string, number>();
+  let repeatsWithSource = 0;
+  let repeats = 0;
+  cacheSim.gpuAssigns.forEach((a, i) => {
+    if (!a.kernel) return;
+    if (!firstByKernel.has(a.kernel)) firstByKernel.set(a.kernel, i);
+    else {
+      repeats++;
+      if (a.wgsl > 0 || a.msl > 0) repeatsWithSource++;
+    }
+  });
+  const firsts = [...firstByKernel.values()].map((i) => cacheSim.gpuAssigns[i]!);
+  check(
+    firsts.length > 0 && firsts.every((a) => a.wgsl > 0 && a.msl === 0) && repeats > 0 && repeatsWithSource === 0,
+    `a web device that caches kernels gets WGSL only, once per kernel (${firsts.length} kernels, ${repeats} later assigns without source, ${Math.max(...cacheSim.gpuAssigns.map((a) => a.bytes))} bytes largest, ${Math.min(...cacheSim.gpuAssigns.map((a) => a.bytes))} smallest)`,
+  );
+  check(
+    nativeSim.gpuAssigns.length > 0 && nativeSim.gpuAssigns.every((a) => a.wgsl === 0 && a.msl > 0),
+    `a native device without the cache flag gets Metal only, every time (${nativeSim.gpuAssigns.length} assigns)`,
+  );
+  const someKernel = firsts[0]?.kernel;
+  const kernelRes = someKernel ? await fetch(`${base}/api/kernels/${someKernel}?form=wgsl`) : null;
+  const kernelBody = kernelRes ? ((await kernelRes.json()) as { wgsl?: string }) : {};
+  check(kernelRes?.status === 200 && (kernelBody.wgsl ?? "").includes("@compute"), `GET /api/kernels/<hash>?form=wgsl returns the source (${kernelBody.wgsl?.length ?? 0} chars)`);
+  const snapNow = coord.snapshot();
+  check(
+    snapNow.tasks.length <= 6 && snapNow.tasks.slice(1).every((t) => t.jobs.length === 0 && t.notes.length === 0 && !!t.summary) && snapNow.ledger.length <= 20,
+    `snapshot: newest task in full, ${snapNow.tasks.length - 1} summaries, ${snapNow.ledger.length} ledger entries, ${JSON.stringify(snapNow).length} bytes`,
+  );
+  const slim = (await (await fetch(`${base}/api/pool/slim`)).json()) as PoolSlim;
+  check(
+    slim.task?.id === final.id && slim.task.tiles.length > 0 && slim.task.tiles.every((t) => t.state !== "accepted" || (t.png ?? "").endsWith("/result.png")) && JSON.stringify(slim).length < 12_000,
+    `GET /api/pool/slim: ${slim.task?.tiles.length} tiles, ${JSON.stringify(slim).length} bytes, headline "${slim.task?.headline?.slice(0, 40)}"`,
+  );
+  check(coordLines.some((l) => / joined: .* ws-deflate=(yes|no)$/.test(l)), `device joins log whether per-message deflate was offered (${coordLines.find((l) => l.includes("ws-deflate="))?.split("ws-deflate=")[1] ?? "none"})`);
   const evidence = final.jobs.filter((j) => j.kind !== "gpu" && j.state === "accepted");
   check(
     evidence.length > 0 && evidence.every((j) => j.priceMicros === (j.kind === "read" ? READ_PRICE_MICROS : RESEARCH_BASE_MICROS + RESEARCH_PER_PAGE_MICROS * 2)),
@@ -731,6 +774,14 @@ async function main() {
   check(dashEvents.some((e) => e.type === "paid"), "dashboard saw paid");
   check(dashEvents.some((e) => e.type === "task.done"), "dashboard saw task.done");
   check(dashSnapshots >= 2, `dashboard got ${dashSnapshots} snapshots`);
+  const gaps = remoteSnapshotTimes.slice(1).map((t, i) => t - remoteSnapshotTimes[i]!);
+  check(
+    remoteSnapshotTimes.length >= 2 && Math.min(...gaps) >= 700 && remoteSnapshotTimes.length < dashSnapshots,
+    `a dashboard through the tunnel gets at most one snapshot a second (${remoteSnapshotTimes.length} snapshots, shortest gap ${Math.min(...gaps)} ms; local dashboard ${dashSnapshots})`,
+  );
+  remoteDash.close();
+  const gz = await fetch(`${base}/api/state`, { headers: { "Accept-Encoding": "gzip" } });
+  check(gz.status === 200 && gz.headers.get("content-encoding") === "gzip" && Array.isArray(((await gz.json()) as { tasks?: unknown[] }).tasks), "GET /api/state is gzipped when the client accepts it");
 
   const sum = (type: string, account?: string) =>
     ledgerAll.filter((e) => e.type === type && (!account || e.account === account)).reduce((s, e) => s + e.amountMicros, 0);

@@ -63,38 +63,58 @@ public struct SkyScene: Equatable, Sendable {
 public enum SkyLayout {
     public static let slotCount = 64
 
+    private static let assignmentLock = NSLock()
+    nonisolated(unsafe) private static var assignments: [Bool: [String: Int]] = [:]
+
     public static func positions(for nodes: [SkyNode], in size: CGSize) -> [String: CGPoint] {
         guard size.width > 1, size.height > 1, !nodes.isEmpty else { return [:] }
         let slots = slotPoints(in: size)
         let region = skyRegion(in: size)
-        var taken = Set<Int>()
-        var result: [String: CGPoint] = [:]
         let portrait = size.height > size.width
         let hero = selfPoint(in: size)
         let heroId = portrait ? nodes.first(where: \.isSelf)?.id : nil
-        if heroId != nil {
+        var reserved = Set<Int>()
+        if portrait {
             for (index, slot) in slots.enumerated() where abs(slot.x - hero.x) < size.width * 0.3 && abs(slot.y - hero.y) < size.height * 0.07 {
-                taken.insert(index)
+                reserved.insert(index)
             }
         }
-        for id in Set(nodes.map(\.id)).sorted() {
-            if id == heroId {
-                result[id] = hero
-                continue
+        let ids = Set(nodes.map(\.id)).subtracting(heroId.map { [$0] } ?? [])
+        assignmentLock.lock()
+        var table = assignments[portrait] ?? [:]
+        var taken = reserved
+        var settledIds: [String: Int] = [:]
+        for id in ids.sorted() {
+            if let slot = table[id], slot < slots.count, !taken.contains(slot) {
+                taken.insert(slot)
+                settledIds[id] = slot
             }
+        }
+        for id in ids.sorted() where settledIds[id] == nil {
             var state = stableHash(id)
-            var chosen: Int?
             for _ in 0..<(slots.count * 6) {
                 let slot = Int(splitMix(&state) % UInt64(slots.count))
                 if !taken.contains(slot) {
-                    chosen = slot
+                    taken.insert(slot)
+                    settledIds[id] = slot
+                    table = table.filter { $0.value != slot }
+                    table[id] = slot
                     break
                 }
             }
-            if let chosen {
-                taken.insert(chosen)
-                result[id] = slots[chosen]
+        }
+        if table.count > 1024 {
+            table = table.filter { ids.contains($0.key) }
+        }
+        assignments[portrait] = table
+        assignmentLock.unlock()
+        var result: [String: CGPoint] = [:]
+        if let heroId { result[heroId] = hero }
+        for id in ids {
+            if let slot = settledIds[id] {
+                result[id] = slots[slot]
             } else {
+                var state = stableHash(id)
                 let a = Double(splitMix(&state) % 10_000) / 10_000
                 let b = Double(splitMix(&state) % 10_000) / 10_000
                 result[id] = CGPoint(x: region.minX + region.width * a, y: region.minY + region.height * b)

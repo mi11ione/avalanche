@@ -118,6 +118,9 @@ struct Options {
     var sequence: Int?
     var fps = 30.0
     var calm: [CGRect] = []
+    var live = false
+    var heartbeat: Double?
+    var zones: [(Int, Int, CGRect)] = []
 
     init(arguments: [String]) {
         var index = 1
@@ -147,6 +150,16 @@ struct Options {
             case "--linear": linear = true
             case "--sequence": sequence = next().flatMap { Int($0) }
             case "--fps": fps = next().flatMap { Double($0) } ?? fps
+            case "--live": live = true
+            case "--heartbeat": heartbeat = next().flatMap { Double($0) }
+            case "--zone":
+                if let text = next() {
+                    let parts = text.split(separator: ":")
+                    let numbers = parts.count == 3 ? parts[2].split(separator: ",").compactMap { Double($0) } : []
+                    if let first = parts.first.flatMap({ Int($0) }), parts.count == 3, let last = Int(parts[1]), numbers.count == 4 {
+                        zones.append((first, last, CGRect(x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3])))
+                    }
+                }
             case "--calm":
                 if let text = next() {
                     let parts = text.split(separator: ",").compactMap { Double($0) }
@@ -213,6 +226,35 @@ func mockOverlay(_ image: CGImage, scene: SkyScene, scale: Float) -> CGImage {
 
 let options = Options(arguments: CommandLine.arguments)
 
+if CommandLine.arguments.contains("--layout-test") {
+    let size = CGSize(width: 1440, height: 810)
+    var pool: [SkyNode] = []
+    var known: [String: CGPoint] = [:]
+    var moved = 0
+    var collisions = 0
+    for round in 0..<400 {
+        let roll = PreviewRandom.value(round, 11)
+        if pool.count > 4, roll < 0.35 {
+            pool.remove(at: Int(PreviewRandom.value(round, 12) * Double(pool.count)) % pool.count)
+        } else if pool.count < 40 {
+            let id = "device-\(Int(PreviewRandom.value(round, 13) * 70))"
+            if !pool.contains(where: { $0.id == id }) {
+                pool.append(SkyNode(id: id, kind: .mac, online: true, activity: 0.5, isSelf: false))
+                known[id] = nil
+            }
+        }
+        let positions = SkyLayout.positions(for: pool.shuffled(), in: size)
+        for node in pool {
+            guard let point = positions[node.id] else { continue }
+            if let before = known[node.id], before != point { moved += 1 }
+            known[node.id] = point
+        }
+        if Set(positions.values.map { "\($0.x),\($0.y)" }).count != positions.count { collisions += 1 }
+    }
+    print("layout test: 400 rounds of joins and leaves, moved while in pool \(moved), rounds with shared slots \(collisions)")
+    exit(0)
+}
+
 if options.snapshot != nil || options.bench != nil {
     let defaultSize = options.scenario == .phone ? (1179, 2556) : (1920, 1080)
     let size = options.size ?? defaultSize
@@ -227,6 +269,20 @@ if options.snapshot != nil || options.bench != nil {
     }
     scene.calmZones = options.calm
     do {
+        if options.live, let count = options.sequence, let prefix = options.snapshot {
+            try SkyOffscreen.renderLive(frames: count, framesPerSecond: options.fps, width: size.0, height: size.1, scale: scale, time: options.time, now: now, style: options.style, scene: { frame in
+                let offset = Double(frame) / options.fps
+                var frameScene = ScenarioBuilder.scene(for: options.scenario, time: options.time + offset, now: now.addingTimeInterval(offset))
+                if let energy = options.energy { frameScene.energy = energy }
+                if options.only { frameScene.pulses = [] }
+                frameScene.calmZones = options.calm + options.zones.filter { frame >= $0.0 && (frame < $0.1 || $0.1 < 0) }.map { $0.2 }
+                return frameScene
+            }, frame: { frame, image in
+                try writePNG(image, to: String(format: "%@-%04d.png", prefix, frame))
+            })
+            print("wrote \(count) live frames")
+            exit(0)
+        }
         if let count = options.sequence, let prefix = options.snapshot {
             for frame in 0..<count {
                 let time = options.time + Double(frame) / options.fps
@@ -295,7 +351,41 @@ struct PreviewRoot: View {
     }
 }
 
+final class Heartbeat {
+    private var last = CFAbsoluteTimeGetCurrent()
+    private var gaps: [Double] = []
+    private var timer: Timer?
+
+    func start(seconds: Double) {
+        timer = Timer.scheduledTimer(withTimeInterval: 0.002, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            self.gaps.append((now - self.last) * 1000)
+            self.last = now
+        }
+        Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            let sorted = self.gaps.dropFirst(200).sorted()
+            if sorted.isEmpty { print("heartbeat: no samples") } else {
+                print(String(format: "heartbeat over %d ticks: median %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms", sorted.count, sorted[sorted.count / 2], sorted[sorted.count * 95 / 100], sorted[sorted.count * 99 / 100], sorted[sorted.count - 1]))
+            }
+            exit(0)
+        }
+    }
+}
+
+let heartbeat = Heartbeat()
 let app = NSApplication.shared
+if let seconds = options.heartbeat {
+    app.setActivationPolicy(.accessory)
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 810), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    window.title = "sky-preview heartbeat"
+    window.contentView = NSHostingView(rootView: PreviewRoot())
+    window.center()
+    window.orderFrontRegardless()
+    heartbeat.start(seconds: seconds)
+    app.run()
+}
 app.setActivationPolicy(.regular)
 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 810), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
 window.title = "sky-preview"

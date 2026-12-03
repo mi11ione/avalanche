@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { startCoordinator } from "./coordinator";
+import { startCoordinator, type Timing } from "./coordinator";
 import { createBilling } from "./creem/index";
 import { createKernelToolchain } from "./gpu/index";
 import { createKeenable } from "./keenable";
@@ -24,7 +24,12 @@ const verda = process.env.VERDA_API_KEY
   : null;
 if (!verda) console.warn("VERDA_API_KEY is not set: the guaranteed tier (Verda) is off");
 
+const timing: Partial<Timing> = {};
+if (Number(process.env.ROUND_TIMEOUT_MS) > 0) timing.roundMs = Number(process.env.ROUND_TIMEOUT_MS);
+if (Number(process.env.TASK_TIMEOUT_MS) > 0) timing.taskMs = Number(process.env.TASK_TIMEOUT_MS);
+
 const coordinator = startCoordinator({
+  timing,
   port,
   dbPath: process.env.DB_PATH || join(repoRoot, "data", "nightshift.sqlite"),
   publicUrl: process.env.PUBLIC_URL || `http://localhost:${port}`,
@@ -36,6 +41,13 @@ const coordinator = startCoordinator({
   seedWalletMicros: process.env.SEED_WALLET_MICROS ? Number(process.env.SEED_WALLET_MICROS) : undefined,
   cloud: verda ? [verda] : [],
   cloudAfterMs: process.env.VERDA_AFTER_MS ? Number(process.env.VERDA_AFTER_MS) : undefined,
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error(`unhandled rejection, the coordinator keeps running: ${String((reason as Error)?.stack ?? reason)}`);
+});
+process.on("uncaughtException", (error) => {
+  console.error(`uncaught exception, the coordinator keeps running: ${String(error?.stack ?? error)}`);
 });
 
 if (verda) {

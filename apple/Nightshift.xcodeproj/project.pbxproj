@@ -27,6 +27,7 @@
 		A9D3CD1C0520C36FA87B5FAA /* Picture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15469E290771B6D7A8D4D01F /* Picture.swift */; };
 		DC0E548C4AB37DD84066E665 /* FrameLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23F4001D4B9F3885D955ACDE /* FrameLog.swift */; };
 		E4E428B9AA0A4226433230B0 /* NightshiftGPU in Frameworks */ = {isa = PBXBuildFile; productRef = C72CA905C8F5D6F5EF70A0CD /* NightshiftGPU */; };
+		E6BA18375CFA1FE2A672E31D /* WorkTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 763E26B443ED1127FC1CBABD /* WorkTrace.swift */; };
 		EC22F7BE053BC2ADD0532466 /* PhoneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39C3A06FC3978C6EC11AB2AC /* PhoneView.swift */; };
 /* End PBXBuildFile section */
 
@@ -43,6 +44,7 @@
 		39E73A4CE1908C0B9E39534F /* NightshiftApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NightshiftApp.swift; sourceTree = "<group>"; };
 		452B94DC95E5F27520AC5DF9 /* Nightshift-iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "Nightshift-iOS.entitlements"; sourceTree = "<group>"; };
 		465C89BD5774500A2125A010 /* AskLine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskLine.swift; sourceTree = "<group>"; };
+		763E26B443ED1127FC1CBABD /* WorkTrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkTrace.swift; sourceTree = "<group>"; };
 		84C94DF4BE0E02D1B2FFB650 /* Nightshift.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Nightshift.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		9178BC5E2717A096654284E9 /* NightshiftKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = NightshiftKit; path = NightshiftKit; sourceTree = SOURCE_ROOT; };
 		9434F20BCD18771FB901DFC8 /* Markdown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Markdown.swift; sourceTree = "<group>"; };
@@ -118,6 +120,7 @@
 				09F7FEA178F6D6AB62E67FF8 /* StageView.swift */,
 				01CC4B0D0BD8EA9BCF643BE3 /* TaskViews.swift */,
 				A5C3C43CA444AE68BBDDEDB9 /* Theme.swift */,
+				763E26B443ED1127FC1CBABD /* WorkTrace.swift */,
 			);
 			path = Nightshift;
 			sourceTree = "<group>";
@@ -217,6 +220,7 @@
 				012C0876FC11C09D9ED185F9 /* StageView.swift in Sources */,
 				70255671CCD5C2BA102341C8 /* TaskViews.swift in Sources */,
 				A4F720202AB92DA8769F1D04 /* Theme.swift in Sources */,
+				E6BA18375CFA1FE2A672E31D /* WorkTrace.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -33,12 +33,14 @@ export interface SimDeviceSpec {
   gpuRunner?: "hash" | "deno";
   stall?: { kind: JobKind; ms: number };
   z64?: boolean;
+  kernelCache?: boolean;
 }
 
 export interface SimDevice {
   spec: SimDeviceSpec;
   log: string[];
   settled: { leaseId: string; accepted: boolean; paidMicros: number; detail: string }[];
+  gpuAssigns: { kernel?: string; wgsl: number; msl: number; bytes: number }[];
   dropped: boolean;
   stop(): void;
 }
@@ -169,7 +171,7 @@ function sleep(ms: number) {
 export function startSimDevice(baseUrl: string, spec: SimDeviceSpec, onLog?: (line: string) => void): SimDevice {
   const wsUrl = `${baseUrl.replace(/^http/, "ws")}/ws/worker`;
   const caps = CAPS[spec.profile](spec.id);
-  const device: SimDevice = { spec, log: [], settled: [], dropped: false, stop: () => {} };
+  const device: SimDevice = { spec, log: [], settled: [], gpuAssigns: [], dropped: false, stop: () => {} };
   const say = (s: string) => {
     device.log.push(s);
     onLog?.(`[${spec.id}] ${s}`);
@@ -318,6 +320,7 @@ export function startSimDevice(baseUrl: string, spec: SimDeviceSpec, onLog?: (li
         owner: `sim-owner-${spec.profile}`,
         caps,
         status: { state: "idle", charging: true, battery: 0.9 },
+        ...(spec.kernelCache ? { kernelCache: true } : {}),
       });
     };
     ws.onmessage = (ev) => {
@@ -325,7 +328,10 @@ export function startSimDevice(baseUrl: string, spec: SimDeviceSpec, onLog?: (li
       const msg = JSON.parse(String(ev.data)) as ServerToWorker;
       if (msg.t === "ping") sendMsg({ t: "pong" });
       else if (msg.t === "welcome") say(`welcome, earned so far ${msg.earnedMicros}`);
-      else if (msg.t === "assign") void runJob(msg);
+      else if (msg.t === "assign") {
+        if (msg.kind === "gpu") device.gpuAssigns.push({ kernel: msg.payload.kernel, wgsl: msg.payload.wgsl?.length ?? 0, msl: msg.payload.msl?.length ?? 0, bytes: String(ev.data).length });
+        void runJob(msg);
+      }
       else if (msg.t === "cancel") {
         cancelled.add(msg.leaseId);
         say(`cancelled ${msg.leaseId}: ${msg.reason}`);

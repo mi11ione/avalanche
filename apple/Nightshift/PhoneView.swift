@@ -8,6 +8,7 @@ struct PhoneView: View {
     let model: AppModel
     @State private var page = PhoneView.launchPage
     @State private var showSettings = PhoneView.launchSettings
+    @State private var laidOut = false
     private let scale = TypeScale(unit: 1)
 
     private static var launchPage: Int {
@@ -44,16 +45,18 @@ struct PhoneView: View {
         let detail = model.showDetail && task?.state == .done
         let covered = showSettings || detail
         return ZStack(alignment: .top) {
-            SkyLayer(model: model, calm: picture != nil && clearing || covered ? [] : metrics.calmZones(page: page, task: task))
-
-            if picture != nil, phase == .assembling {
-                StippleField(density: 0.74, feather: 0)
-                    .ignoresSafeArea()
-                    .transition(.opacity)
-            }
+            SkyLayer(
+                model: model,
+                calm: !laidOut || covered || picture != nil ? [] : metrics.calmZones(page: page, task: task),
+                clear: picture != nil || covered ? [] : metrics.calmZones(page: page, task: task),
+                size: CGSize(width: metrics.fullWidth, height: metrics.fullHeight),
+                starsOnly: picture != nil,
+                dim: picture != nil ? phase == .assembling : model.stageOpen,
+                field: picture != nil
+            )
 
             if let picture, let phase {
-                PictureLayer(plan: picture, store: model.pictures, phase: phase, placement: .fit(top: metrics.pictureTop + metrics.insets.top))
+                PictureLayer(plan: picture, store: model.pictures, phase: phase, placement: .ground)
                     .ignoresSafeArea()
                     .opacity(covered ? 0.2 : 1)
                     .transition(.opacity)
@@ -72,14 +75,14 @@ struct PhoneView: View {
             if let picture, clearing {
                 PictureCount(plan: picture, store: model.pictures, task: task, compact: true)
                     .inked()
-                    .padding(.top, metrics.pictureBottom + 44)
+                    .padding(.top, metrics.pictureTop - 70)
                     .opacity(covered ? 0 : 1)
                     .transition(.opacity)
             }
 
             if showSettings {
                 PhoneSettings(model: model, shown: $showSettings)
-                    .background { StippleField(density: 0.88, feather: 0).ignoresSafeArea() }
+                    .background { Ink.navy.opacity(0.88).ignoresSafeArea() }
                     .transition(.opacity)
             }
 
@@ -87,6 +90,10 @@ struct PhoneView: View {
                 DetailSheet(task: task, model: model, compact: true)
                     .transition(.opacity)
             }
+        }
+        .task {
+            try? await Task.sleep(for: .milliseconds(600))
+            laidOut = true
         }
         .animation(Motion.settle, value: showSettings)
         .animation(Motion.quick, value: detail)
@@ -103,29 +110,27 @@ struct PhoneMetrics {
 
     var margin: CGFloat { 26 }
     var fullWidth: CGFloat { size.width + insets.leading + insets.trailing }
-    var pictureTop: CGFloat { 58 }
 
     var pictureHeight: CGFloat {
         guard let picture else { return 0 }
-        return fullWidth * CGFloat(picture.height) / CGFloat(picture.width)
+        return fullWidth * PicturePlacement.groundZoom * CGFloat(picture.height) / CGFloat(picture.width)
     }
 
-    var pictureBottom: CGFloat { pictureTop + pictureHeight }
     var fullHeight: CGFloat { size.height + insets.top + insets.bottom }
-    var storyTop: CGFloat { max(pictureBottom + 26, size.height * 0.4) }
-    var blockBottom: CGFloat { size.height * 0.2 }
+    var pictureTop: CGFloat { size.height + insets.bottom - pictureHeight }
+    var storyTop: CGFloat { picture == nil ? size.height * 0.38 : max(88, size.height * 0.14) }
+    var blockBottom: CGFloat { picture == nil ? size.height * 0.2 : size.height - pictureTop + 46 }
 
     func calmZones(page: Int, task: TaskView?) -> [CGRect] {
         let full = fullHeight
+        guard size.width > 200, full > 400 else { return [] }
         func zone(_ top: CGFloat, _ height: CGFloat) -> CGRect {
             CGRect(x: 0.03, y: (insets.top + top) / full, width: 0.94, height: height / full)
         }
         if page == 0 {
-            var zones = [zone(size.height - blockBottom - 200, 216)]
-            if picture != nil, task?.state == .done { zones.append(zone(pictureBottom + 10, 150)) }
-            return zones
+            return [zone(-insets.top + 30, insets.top + 28), zone(size.height - blockBottom - 200, 216)]
         }
-        var zones = [zone(size.height - blockBottom - 70, 86)]
+        var zones = [zone(-insets.top + 30, insets.top + 28), zone(size.height - blockBottom - 70, 86)]
         if task != nil { zones.append(zone(storyTop - 20, 280)) }
         return zones
     }
@@ -170,7 +175,7 @@ struct PhoneHome: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .inked()
                         .padding(.horizontal, metrics.margin)
-                        .padding(.top, metrics.pictureBottom + 26)
+                        .padding(.top, metrics.storyTop)
                         .transition(.opacity)
                 }
             }
@@ -190,14 +195,14 @@ struct PhoneHome: View {
                         .foregroundStyle(Ink.primary)
                         .padding(.top, 2)
                     Text(activity(worker))
-                        .font(scale.sans(19, .semibold))
+                        .font(scale.sans(21, .semibold))
                         .foregroundStyle(activityColor(worker))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .padding(.top, 22)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .padding(.top, 20)
                         .contentTransition(.opacity)
-                        .id(activity(worker))
-                        .transition(.opacity)
                 }
                 .inked()
                 .padding(.bottom, metrics.blockBottom)
@@ -209,9 +214,10 @@ struct PhoneHome: View {
                 Button(model.handle) { showSettings = true }
                     .buttonStyle(QuietButtonStyle())
                     .font(scale.mono(13, .medium))
-                    .foregroundStyle(Ink.primary.opacity(0.8))
+                    .foregroundStyle(Ink.primary)
                     .inked()
                     .padding(.bottom, 12)
+                    .opacity(pictured ? 0 : 1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -235,12 +241,12 @@ struct PhoneHome: View {
         if let flash, model.lending {
             return flash.accepted ? Credits.gain(flash.paidMicros) : "not accepted · \(model.readable(flash.detail))"
         }
-        return DeviceWords.doing(worker: worker, lending: model.lending, includePreparing: true)
+        return DeviceWords.doing(worker: worker, lending: model.lending, onlyWhenCharging: model.onlyWhenCharging, includePreparing: true)
     }
 
     private func activityColor(_ worker: LocalWorker) -> Color {
         if let flash, model.lending { return flash.accepted ? Ink.warm : Ink.alarm }
-        return model.lending ? Ink.primary : Ink.tertiary
+        return model.lending ? .white : Ink.secondary
     }
 }
 
@@ -254,7 +260,7 @@ struct PhoneAsk: View {
         let task = model.stageTask
         VStack(alignment: .leading, spacing: 0) {
             if let task {
-                TaskStory(task: task, model: model, compact: true, scrim: model.pictures.scrim(metrics.picture))
+                TaskStory(task: task, model: model, compact: true, scrim: model.pictures.scrim(metrics.picture), overField: metrics.picture != nil)
                     .id(task.id)
                     .padding(.top, metrics.storyTop)
                     .transition(.opacity)
@@ -275,9 +281,12 @@ struct PhoneAsk: View {
                 }
             }
             Spacer(minLength: 0)
-            AskLine(model: model, size: 21, focus: $focused)
-                .inked()
-                .padding(.bottom, metrics.blockBottom)
+            if task == nil || task?.state != .done || focused || !model.askDraft.isEmpty {
+                AskLine(model: model, size: 21, focus: $focused)
+                    .inked()
+                    .padding(.bottom, metrics.blockBottom)
+                    .transition(.opacity)
+            }
         }
         .padding(.horizontal, metrics.margin)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -310,8 +319,19 @@ struct PhoneSettings: View {
                 Text("Lend while I use this \(DeviceWords.selfNoun)")
                     .font(scale.sans(13))
                     .foregroundStyle(Ink.tertiary)
-                Button(model.lendWhileActive ? "yes, keep working" : "no, only when idle and charging") {
+                Button(model.lendWhileActive ? "yes, keep working" : "no, only when idle") {
                     model.lendWhileActive.toggle()
+                }
+                .buttonStyle(QuietButtonStyle())
+                .font(scale.sans(18))
+                .foregroundStyle(Ink.primary)
+            }
+            VStack(alignment: .leading, spacing: scale.pt(8)) {
+                Text("Lend on battery")
+                    .font(scale.sans(13))
+                    .foregroundStyle(Ink.tertiary)
+                Button(model.onlyWhenCharging ? "no, only while charging" : "yes, until the battery is low") {
+                    model.onlyWhenCharging.toggle()
                 }
                 .buttonStyle(QuietButtonStyle())
                 .font(scale.sans(18))
