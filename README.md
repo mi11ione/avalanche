@@ -1,4 +1,4 @@
-# Avalanche
+# Galaxy Agents
 
 A marketplace for idle consumer devices. Macs, iPhones, iPads and browser tabs join a pool over a WebSocket. Businesses and agents send a task in plain language over HTTP and pay per verified job. A Claude orchestrator turns each task into rounds of small typed jobs. The coordinator sends only work that is cheaper to check than to do, checks every result before anyone is paid, and writes the answer from accepted results only.
 
